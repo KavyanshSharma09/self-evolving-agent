@@ -70,6 +70,7 @@ def _log_validation(event: dict) -> None:
 # Directory where all tools reside
 TOOLS_DIR = pathlib.Path(__file__).parent / "tools"
 REGISTRY_PATH = TOOLS_DIR / "registry.json"
+PENDING_DIR = TOOLS_DIR / "_pending_review"
 WORKSPACE_DIR = pathlib.Path(__file__).parent / "workspace"
 _MODEL_BLOCKED_TOOLS = {"rollback_tool", "list_available_tools"}
 
@@ -375,7 +376,7 @@ def list_available_tools() -> list:
              "query": {"type": "string"}, "limit": {"type": "integer"}},
              "required": ["query"]}},
         {"name": "submit_tool", "type": "core", "version": "built-in",
-         "description": "Validate and install a capability using the harness validation pipeline.",
+         "description": "Validate and queue a capability for human review before installation.",
          "input_schema": {"type": "object", "properties": {
              "manifest": {"type": "object"}, "code": {"type": "string"},
              "dry_run": {"type": "boolean", "default": False}},
@@ -1086,6 +1087,166 @@ def _promote_version(tool_name: str, version: str, code: str, manifest: dict, re
     return {"ok": True, "details": [f"Installed {tool_name} v{version}"] + details}
 
 
+def _stage_pending_tool(tool_name: str, version: str, code: str, manifest: dict) -> dict:
+    """Store a validated model submission without making it executable by the agent."""
+    PENDING_DIR.mkdir(parents=True, exist_ok=True)
+    tool_dir = PENDING_DIR / tool_name
+    if PENDING_DIR.is_symlink() or tool_dir.is_symlink():
+        return {"ok": False, "details": ["Pending review path must not contain symlinks"]}
+    tool_dir.mkdir(parents=True, exist_ok=True)
+    pending_path = tool_dir / version
+    if pending_path.exists() or pending_path.is_symlink():
+        return {"ok": False, "details": ["This version is already waiting for review"]}
+
+    staging_path = pathlib.Path(tempfile.mkdtemp(prefix=f".{version}-", dir=tool_dir))
+    try:
+        (staging_path / "manifest.json").write_text(
+            json.dumps(manifest, indent=2), encoding="utf-8"
+        )
+        if manifest.get("kind") != "workflow" and code:
+            (staging_path / "main.py").write_text(code, encoding="utf-8")
+        staging_path.replace(pending_path)
+    except Exception:
+        shutil.rmtree(staging_path, ignore_errors=True)
+        raise
+    return {
+        "ok": True,
+        "details": [f"Queued {tool_name} v{version} for human review"],
+        "pending_path": str(pending_path),
+    }
+
+
+def list_pending_tools() -> list:
+    """Return validated model submissions awaiting a local human review."""
+    pending = []
+    if not PENDING_DIR.is_dir() or PENDING_DIR.is_symlink():
+        return pending
+
+    for tool_dir in sorted(PENDING_DIR.iterdir()):
+        if (
+            not tool_dir.is_dir()
+            or tool_dir.is_symlink()
+            or not re.match(r"^[a-z][a-z0-9_]*$", tool_dir.name)
+        ):
+            continue
+        for version_dir in sorted(tool_dir.iterdir()):
+            manifest_path = version_dir / "manifest.json"
+            if (
+                not version_dir.is_dir()
+                or version_dir.is_symlink()
+                or not _SEMVER_RE.match(version_dir.name)
+                or not manifest_path.is_file()
+                or manifest_path.is_symlink()
+            ):
+                continue
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                code_path = version_dir / "main.py"
+                if code_path.is_symlink():
+                    continue
+                code = code_path.read_text(encoding="utf-8") if code_path.is_file() else ""
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(manifest, dict):
+                continue
+            pending.append({"manifest": manifest, "code": code})
+    return pending
+
+
+def approve_tool(tool_name: str, version: str) -> dict:
+    """Revalidate and promote a pending capability after an explicit local approval."""
+    if not re.match(r"^[a-z][a-z0-9_]*$", tool_name) or not _SEMVER_RE.match(version):
+        return {"ok": False, "status": "rejected", "details": ["Invalid tool name or version"]}
+
+    tool_dir = PENDING_DIR / tool_name
+    pending_path = tool_dir / version
+    try:
+        pending_path.resolve().relative_to(PENDING_DIR.resolve())
+    except (OSError, ValueError):
+        return {"ok": False, "status": "not_found", "details": ["Pending path is invalid"]}
+    if (
+        not pending_path.is_dir()
+        or pending_path.is_symlink()
+        or tool_dir.is_symlink()
+        or PENDING_DIR.is_symlink()
+    ):
+        return {"ok": False, "status": "not_found", "details": ["Pending version not found"]}
+
+    try:
+        manifest_path = pending_path / "manifest.json"
+        code_path = pending_path / "main.py"
+        if manifest_path.is_symlink() or code_path.is_symlink():
+            return {"ok": False, "status": "rejected", "details": ["Pending files must not be symlinks"]}
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        code = code_path.read_text(encoding="utf-8") if code_path.is_file() else ""
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"ok": False, "status": "rejected", "details": [f"Could not read pending version: {exc}"]}
+
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("name") != tool_name
+        or manifest.get("version") != version
+    ):
+        return {"ok": False, "status": "rejected", "details": ["Pending manifest does not match its directory"]}
+
+    validation = submit_tool(manifest, code, dry_run=True, approval_granted=True)
+    if not validation["ok"]:
+        return {"ok": False, "status": "rejected", "details": validation["stages"]}
+
+    registry = load_registry()
+    promoted = _promote_version(tool_name, version, code, manifest, registry)
+    if not promoted["ok"]:
+        return {"ok": False, "status": "rejected", "details": promoted["details"]}
+    save_registry(registry)
+    shutil.rmtree(pending_path)
+    _log_validation({
+        "event": "approve_tool",
+        "tool": tool_name,
+        "version": version,
+        "status": "accepted",
+    })
+    return {"ok": True, "status": "accepted", "details": promoted["details"]}
+
+
+def _safe_review_text(value) -> str:
+    """Escape terminal controls and Unicode formatting characters in untrusted text."""
+    safe = []
+    for character in str(value):
+        if character in ("\n", "\t") or character.isprintable():
+            safe.append(character)
+        else:
+            safe.append(f"\\u{ord(character):04x}")
+    return "".join(safe)
+
+
+def review_pending_tools_cli() -> None:
+    """Display queued capabilities and require explicit local approval to install."""
+    pending = list_pending_tools()
+    if not pending:
+        print("No capabilities are waiting for review.\n")
+        return
+
+    for candidate in pending:
+        manifest = candidate["manifest"]
+        name = _safe_review_text(manifest.get("name", ""))
+        version = _safe_review_text(manifest.get("version", ""))
+        approval = f"approve {name}@{version}"
+        print(f"\nPending capability: {name} v{version}")
+        print("Manifest:")
+        print(json.dumps(manifest, indent=2))
+        if candidate["code"]:
+            print("Source code:")
+            print(_safe_review_text(candidate["code"]))
+        confirmation = input(
+            f"Review the content above. Type '{approval}' to install, or press Enter to skip: "
+        ).strip()
+        if confirmation != approval:
+            print("Left pending.\n")
+            continue
+        result = approve_tool(name, version)
+        print(f"Review result: {result}\n")
+
+
 def _find_similar_tools(description: str, registry: dict) -> list:
     """Find tools with very similar descriptions."""
     similar = []
@@ -1103,7 +1264,13 @@ def _find_similar_tools(description: str, registry: dict) -> list:
 # Submit tool — full 6-stage validation pipeline
 # ---------------------------------------------------------------------------
 
-def submit_tool(manifest_data: dict, code: str = "", dry_run: bool = False) -> dict:
+def submit_tool(
+    manifest_data: dict,
+    code: str = "",
+    dry_run: bool = False,
+    require_approval: bool = False,
+    approval_granted: bool = False,
+) -> dict:
     """Submit a new or updated tool through the 6-stage validation pipeline.
     Returns structured report: {"ok", "status", "stages": [{"name", "ok", "details"}]}.
     Every run is logged to logs/validation.json for observability."""
@@ -1162,6 +1329,17 @@ def submit_tool(manifest_data: dict, code: str = "", dry_run: bool = False) -> d
 
     # Stage 5: Permission escalation
     stage = _check_permission_escalation(tool_name, manifest_data.get("permissions", {}), registry)
+    if stage.get("needs_approval") and require_approval:
+        stages.append({"name": "permission_escalation", "ok": False, "details": stage["details"]})
+        if dry_run:
+            return _result(False, "needs_approval")
+        pending = _stage_pending_tool(tool_name, version, code, manifest_data)
+        stages.append({"name": "human_review", "ok": pending["ok"], "details": pending["details"]})
+        if not pending["ok"]:
+            return _result(False, "rejected")
+        return _result(True, "pending_review")
+    if stage.get("needs_approval") and approval_granted:
+        stage = {"ok": True, "details": ["Permission escalation approved by a human"]}
     stages.append({"name": "permission_escalation", "ok": stage["ok"], "details": stage["details"]})
     if not stage["ok"]:
         if stage.get("needs_approval"):
@@ -1171,6 +1349,13 @@ def submit_tool(manifest_data: dict, code: str = "", dry_run: bool = False) -> d
     if dry_run:
         stages.append({"name": "dry_run", "ok": True, "details": ["Validation passed (dry run)"]})
         return _result(True, "accepted")
+
+    if require_approval:
+        stage = _stage_pending_tool(tool_name, version, code, manifest_data)
+        stages.append({"name": "human_review", "ok": stage["ok"], "details": stage["details"]})
+        if not stage["ok"]:
+            return _result(False, "rejected")
+        return _result(True, "pending_review")
 
     # Stage 6: Promote
     stage = _promote_version(tool_name, version, code, manifest_data, registry)
@@ -1202,7 +1387,9 @@ def execute(name: str, args: dict) -> dict:
             manifest = args.get("manifest", {})
             code = args.get("code", "")
             dry_run = args.get("dry_run", False)
-            return submit_tool(manifest, code, dry_run=dry_run)
+            return submit_tool(
+                manifest, code, dry_run=dry_run, require_approval=True
+            )
         elif name == "rollback_tool":
             return _rollback_tool(args.get("name", ""), args.get("version"))
         elif name == "run_code":
@@ -1215,3 +1402,10 @@ def execute(name: str, args: dict) -> dict:
     except Exception as e:
         # Absolute last resort — never raise to the agent
         return {"error": "harness_error", "detail": _scrub(f"{type(e).__name__}: {e}")}
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["review_tools"]:
+        review_pending_tools_cli()
+    else:
+        print("Usage: python harness.py review_tools")

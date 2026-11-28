@@ -12,7 +12,7 @@ Three independent blocks, loosely coupled:
 │ (agent_loop) │                              │ (harness.py) │
 └──────┬──────┘                               └──────┬──────┘
        │                                             │
-       │  JSON protocol only                         │  Sandbox (subprocess)
+       │  JSON protocol only                         │  Sandbox (Docker/subprocess)
        │  (no native tool calling)                   │  + Registry (atomic)
        │                                             │
 ┌──────┴──────┐                               ┌──────┴──────┐
@@ -59,14 +59,30 @@ The agent receives the available harness tools and installed capability schemas 
 each task, searches capabilities before acting, and decides for itself whether to
 reuse, compose, use a basic tool, or create a capability. Users do not need to ask it
 to create one: when a task reveals a missing operation worth reusing, the agent can
-submit it through the validation pipeline. Accepted submissions are versioned,
-registered, and logged; simple one-off tasks can use the existing basic tools instead.
+submit it through the validation pipeline. A validated model submission is staged
+for review and is not added to the registry until a person approves it; simple
+one-off tasks can use the existing basic tools instead.
+
+Review staged capabilities with `python harness.py review_tools`. Inspect the displayed
+manifest and source, then type the exact approval phrase shown to install the
+capability. Pending submissions are stored under `tools/_pending_review/` and are
+not executable by the agent.
 
 ### Step 5: Sandbox Hardening
 - Windows-safe subprocess sandbox with `SYSTEMROOT` env handling
-- Optional Docker backend (documented, plain subprocess is default)
+- Hardened Docker backend (enable with `USE_DOCKER=true`): pinned image, no network,
+  non-root user, dropped capabilities, no-new-privileges, PID/resource limits, and
+  read-only container root
+- Docker executions save recoverable workspace snapshots under
+  `.agent_workspace_backups/<workspace-name>/` before tools run; this is recovery
+  support, not a substitute for isolation or a separate backup strategy
 - Defense-in-depth: tools never imported into harness process
-- Model-facing built-ins include workspace tools, capability search, sandboxed code, and validated capability submission; rollback and registry introspection remain unavailable
+- The subprocess fallback is best-effort, not a security boundary; do not use it to
+  run untrusted tools
+- User prompts and tool results are sent to the configured model provider; do not
+  include API keys or other secrets in tasks or workspace data sent to the model
+- Model-facing built-ins include workspace tools, capability search, sandboxed code,
+  and validated capability submission; rollback and registry introspection remain unavailable
 
 ## Quick Start
 
@@ -93,6 +109,7 @@ Create a `.env` file in the project root:
 ```
 API_KEY=your_api_key_here
 BASE_URL=your_api_base_url_here
+USE_DOCKER=true
 ```
 
 ### Running the Agent
@@ -113,7 +130,7 @@ pytest test_step1.py test_steps2to5.py -v
 self-evolving-agent/
 ├── agent_loop.py           # Main agent loop: ask model → parse → execute → repeat
 ├── harness.py              # Core: versioned storage, registry, validation, health tracking
-├── sandbox.py              # Subprocess sandbox for tool execution
+├── sandbox.py              # Hardened Docker and best-effort subprocess execution
 ├── protocol.py             # JSON protocol parser and system prompt builder
 ├── response.py             # LLM client (OpenAI-compatible)
 ├── eval.py                 # Evaluation script with ~10 tasks

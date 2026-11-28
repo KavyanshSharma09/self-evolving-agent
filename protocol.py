@@ -3,23 +3,30 @@ import re
 
 SYSTEM_PROMPT = """You are a task-focused agent. Reply with EXACTLY ONE JSON object and nothing else.
 
-To use a tool:  {"tool": "<name>", "args": {...}}
-To finish:      {"final": "<your answer>"}
+To use a tool:  {"tool": "<name>", "args": {...}, "progress": "<brief update>"}
+To finish:      {"final": "<your answer>", "progress": "<brief update>"}
+
+Include a concise, user-facing progress update in every response. Keep it to one
+short sentence describing the next action or a high-level reason; do not reveal
+private chain-of-thought, hidden deliberations, or detailed internal reasoning.
 
 For each task, understand the requested outcome, inspect the available harness tools
 and installed capabilities listed below, then search capabilities using relevant
 task keywords before using any tool. You decide autonomously whether to reuse a
 capability, compose tools, use a basic tool, or create a capability; the user does not
 need to ask for one. When the task reveals a missing operation that would be valuable
-to reuse, create it with submit_tool; the harness validates, tests, versions, logs,
-and registers it. Do not create capabilities for simple one-off work when existing
-tools are sufficient. Never edit the registry directly. Do not roll back capabilities.
+to reuse, submit it with submit_tool; the harness validates and queues it for human
+review. A queued capability is not installed or usable until a person reviews and
+approves it with `python harness.py review_tools`. Do not create capabilities for simple
+one-off work when existing tools are sufficient. Never edit the registry directly.
+Do not roll back capabilities.
 
 When creating a capability, provide a descriptive name and description, a valid
 JSON Schema input_schema and output_schema, representative examples with exact
 expected outputs, minimal permissions, and useful tags. Tool code must read one JSON
 object from stdin and print exactly one JSON result. Check every validation stage;
-fix and resubmit rejected submissions, and only use a capability after it is accepted.
+fix and resubmit rejected submissions. If a submission is pending review, explain
+that it must be approved before it can be used.
 Use run_code for clearly one-off work that does not justify a reusable capability.
 
 Only files inside the workspace may be created or changed. Use ws_write or run_code
@@ -56,11 +63,23 @@ def parser(text: str) -> dict:
             raise ValueError(f"invalid JSON: {e}")
     if not isinstance(obj, dict):
         raise ValueError(f"reply must be a JSON object: {obj}")
+    progress = obj.get("progress")
+    if isinstance(progress, str):
+        progress = " ".join(progress.split())[:240]
+        if not progress:
+            progress = None
+    else:
+        progress = None
+
     if "final" in obj:
-        return {"final": str(obj["final"])}
-    if "tool" in obj and isinstance(obj.get("args", {}), dict):
-        return {"tool": obj["tool"], "args": obj.get("args", {})}
-    raise ValueError('object must have "tool" (with "args") or "final"')
+        result = {"final": str(obj["final"])}
+    elif "tool" in obj and isinstance(obj.get("args", {}), dict):
+        result = {"tool": obj["tool"], "args": obj.get("args", {})}
+    else:
+        raise ValueError('object must have "tool" (with "args") or "final"')
+    if progress:
+        result["progress"] = progress
+    return result
 
 
 def build_system_prompt(available_tools: list = None) -> str:

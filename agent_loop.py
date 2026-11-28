@@ -32,6 +32,9 @@ def run_agent(task: str) -> str:
             history.append({"role": "user", "content": f"invalid reply: {e}. Reply with exactly one JSON object."})
             continue
 
+        if action.get("progress"):
+            print(f"Progress: {action['progress']}", flush=True)
+
         if "final" in action:
             return action["final"]
 

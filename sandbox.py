@@ -6,9 +6,9 @@ This provides two execution backends:
    Runs Python in a subprocess with timeout, restricted environment, and
    workspace confinement (overrides file I/O to stay within workspace).
 2. Docker backend (enabled via USE_DOCKER=true):
-   Full OS-level container isolation:
-   --network none, --memory 256m, --cpus 0.5, --read-only root filesystem,
-   --tmpfs /tmp:size=64m, and workspace mounted as the only writable volume.
+   OS-level container isolation with networking disabled, resource limits,
+   a non-root user, dropped capabilities, and a read-only root filesystem.
+   The writable workspace is snapshotted before each execution for recovery.
 """
 
 import json
@@ -18,12 +18,21 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
+import zipfile
+from datetime import datetime, timezone
 
 try:
     from dotenv import load_dotenv
     load_dotenv()
 except ImportError:
     pass
+
+
+DOCKER_IMAGE = (
+    "python:3.12-slim@sha256:"
+    "5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -130,6 +139,31 @@ def is_docker_available() -> bool:
         return res.returncode == 0
     except Exception:
         return False
+
+
+def _backup_workspace(cwd) -> pathlib.Path:
+    """Create a recoverable snapshot beside a persistent execution workspace."""
+    if not cwd:
+        return None
+
+    workspace = pathlib.Path(cwd).resolve()
+    if not workspace.is_dir():
+        return None
+
+    backup_dir = workspace.parent / ".agent_workspace_backups" / workspace.name
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup_path = backup_dir / f"snapshot-{timestamp}-{uuid.uuid4().hex[:8]}.zip"
+
+    try:
+        with zipfile.ZipFile(backup_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for path in workspace.rglob("*"):
+                if path.is_file() and not path.is_symlink():
+                    archive.write(path, path.relative_to(workspace).as_posix())
+    except Exception:
+        backup_path.unlink(missing_ok=True)
+        raise
+    return backup_path
 
 
 # ---------------------------------------------------------------------------
@@ -275,8 +309,12 @@ def _run_tool_docker(entry, payload: dict, timeout: float = 5.0, cwd: str = None
         "--network", "none",
         "--memory", "256m",
         "--cpus", "0.5",
+        "--pids-limit", "64",
+        "--user", "65534:65534",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges:true",
         "--read-only",
-        "--tmpfs", "/tmp:size=64m",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m",
         "-v", f"{work_dir_abs}:/workspace:rw",
         "-v", f"{entry_abs}:/tool/main.py:ro",
         "-w", "/workspace",
@@ -291,7 +329,7 @@ def _run_tool_docker(entry, payload: dict, timeout: float = 5.0, cwd: str = None
     for k, v in container_env.items():
         cmd.extend(["-e", f"{k}={v}"])
 
-    cmd.extend(["python:3.12-slim", "python", "-I", "/tool/main.py"])
+    cmd.extend([DOCKER_IMAGE, "python", "-I", "/tool/main.py"])
 
     try:
         proc = subprocess.run(
@@ -343,8 +381,12 @@ def _run_raw_docker(entry, timeout: float = 10.0, cwd=None) -> dict:
         "--network", "none",
         "--memory", "256m",
         "--cpus", "0.5",
+        "--pids-limit", "64",
+        "--user", "65534:65534",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges:true",
         "--read-only",
-        "--tmpfs", "/tmp:size=64m",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m",
         "-v", f"{work_dir_abs}:/workspace:rw",
         "-v", f"{entry_abs}:/tool/snippet.py:ro",
         "-w", "/workspace",
@@ -355,7 +397,7 @@ def _run_raw_docker(entry, timeout: float = 10.0, cwd=None) -> dict:
     }
     for k, v in container_env.items():
         cmd.extend(["-e", f"{k}={v}"])
-    cmd.extend(["python:3.12-slim", "python", "-I", "/tool/snippet.py"])
+    cmd.extend([DOCKER_IMAGE, "python", "-I", "/tool/snippet.py"])
 
     try:
         proc = subprocess.run(
@@ -405,6 +447,10 @@ def run_tool(entry, payload: dict, timeout: float = 5.0, cwd: str = None, env_ex
         {"ok": False, "error": "timeout"|"crash"|"invalid_output", "detail": ...} on failure.
     """
     if is_docker_enabled():
+        try:
+            _backup_workspace(cwd)
+        except Exception as exc:
+            return {"ok": False, "error": "workspace_backup_failed", "detail": str(exc)}
         return _run_tool_docker(entry, payload, timeout=timeout, cwd=cwd, env_extra=env_extra)
     return _run_tool_subprocess(entry, payload, timeout=timeout, cwd=cwd, env_extra=env_extra)
 
@@ -415,5 +461,14 @@ def run_raw(entry, timeout: float = 10.0, cwd=None) -> dict:
     Routes to Docker backend if USE_DOCKER=true, else uses subprocess.
     """
     if is_docker_enabled():
+        try:
+            _backup_workspace(cwd)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": "workspace_backup_failed",
+                "detail": str(exc),
+                "exit_code": 1,
+            }
         return _run_raw_docker(entry, timeout=timeout, cwd=cwd)
     return _run_raw_subprocess(entry, timeout=timeout, cwd=cwd)
