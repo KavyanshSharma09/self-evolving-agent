@@ -16,15 +16,15 @@ def _ensure_migrated():
 def run_agent(task: str) -> str:
     _ensure_migrated()
     history = [{"role": "user", "content": task}]
-    searched = False  # Enforce search_capabilities before submit_tool
+    searched_capabilities = False
 
     for s in range(max_step):
-        # Refresh available tools on every turn so newly created tools are visible
+        # Refresh available tools on every turn so registry changes are visible
         available = list_available_tools()
         system = build_system_prompt(available)
+        print("Thinking...", flush=True)
         reply = ask(history, system=system)
         history.append({"role": "assistant", "content": reply})
-        print(f"[step {s}] model: {reply}")
 
         try:
             action = parser(reply)
@@ -36,16 +36,17 @@ def run_agent(task: str) -> str:
             return action["final"]
 
         name, args = action["tool"], action["args"]
-        if name == "search_capabilities":
-            searched = True
-        # Enforce: must search before submitting a new tool
-        if name == "submit_tool" and not searched:
-            result = {"error": "search_first",
-                      "detail": "Call search_capabilities before submit_tool to check a similar tool doesn't already exist."}
+        print("Working...", flush=True)
+        if name != "search_capabilities" and not searched_capabilities:
+            result = {
+                "error": "search_first",
+                "detail": "Search installed capabilities before using tools or creating a capability.",
+            }
         else:
             result = execute(name, args)
+            if name == "search_capabilities" and "error" not in result:
+                searched_capabilities = True
         result_str = json.dumps(result)
-        print(f"[step {s} tool result: {result_str}]")
         history.append({"role": "user", "content": f"tool result: {result_str}"})
 
     return "stopped: reached max steps"

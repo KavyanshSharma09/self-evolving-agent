@@ -39,16 +39,19 @@ import sys
 _ALLOWED_DIR = os.path.realpath(os.environ["_HARNESS_WORKSPACE"])
 _ENTRY_FILE = os.path.realpath(os.environ["_HARNESS_ENTRY"])
 
-def _is_allowed(path):
-    """Check if a resolved path is within the workspace or is the entry script."""
+def _is_allowed(path, write=False):
+    """Allow workspace paths and read-only access to the entry script."""
     try:
         p = pathlib.Path(path).resolve()
         w = pathlib.Path(_ALLOWED_DIR).resolve()
         if p == pathlib.Path(_ENTRY_FILE).resolve():
-            return True
+            return not write
         return p == w or p.is_relative_to(w)
     except Exception:
         return False
+
+def _is_write_mode(mode):
+    return any(flag in mode for flag in ("w", "a", "x", "+"))
 
 # Override builtins.open to restrict file access
 _original_open = builtins.open
@@ -56,7 +59,7 @@ def _restricted_open(file, mode="r", *args, **kwargs):
     if hasattr(file, "read"):
         return _original_open(file, mode, *args, **kwargs)
     resolved = os.path.realpath(str(file))
-    if not _is_allowed(resolved):
+    if not _is_allowed(resolved, write=_is_write_mode(mode)):
         raise PermissionError(
             "Access denied: path '" + resolved + "' is outside the workspace directory. "
             "Tools can only access files within the workspace."
@@ -69,7 +72,8 @@ builtins.open = _restricted_open
 _original_os_open = os.open
 def _restricted_os_open(file, flags, *args, **kwargs):
     resolved = os.path.realpath(str(file))
-    if not _is_allowed(resolved):
+    write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+    if not _is_allowed(resolved, write=bool(flags & write_flags)):
         raise PermissionError(
             "Access denied: path '" + resolved + "' is outside the workspace directory."
         )
@@ -81,7 +85,7 @@ os.open = _restricted_os_open
 _original_path_open = pathlib.Path.open
 def _restricted_path_open(self, mode="r", *args, **kwargs):
     resolved = os.path.realpath(str(self))
-    if not _is_allowed(resolved):
+    if not _is_allowed(resolved, write=_is_write_mode(mode)):
         raise PermissionError(
             "Access denied: path '" + resolved + "' is outside the workspace directory."
         )
@@ -96,7 +100,7 @@ for _attr in ("read_text", "read_bytes", "write_text", "write_bytes"):
         def _make_wrapper(attr, orig):
             def wrapper(self, *a, **kw):
                 resolved = os.path.realpath(str(self))
-                if not _is_allowed(resolved):
+                if not _is_allowed(resolved, write=attr in ("write_text", "write_bytes")):
                     raise PermissionError(
                         "Access denied: path '" + resolved + "' is outside the workspace directory."
                     )

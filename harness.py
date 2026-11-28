@@ -71,6 +71,7 @@ def _log_validation(event: dict) -> None:
 TOOLS_DIR = pathlib.Path(__file__).parent / "tools"
 REGISTRY_PATH = TOOLS_DIR / "registry.json"
 WORKSPACE_DIR = pathlib.Path(__file__).parent / "workspace"
+_MODEL_BLOCKED_TOOLS = {"rollback_tool", "list_available_tools"}
 
 # ---------------------------------------------------------------------------
 # Semver helpers
@@ -357,34 +358,34 @@ def describe() -> str:
 
 
 def list_available_tools() -> list:
-    """Return a structured list of all available tools: core tools + installed capabilities.
-    Each entry contains name, type (core/capability), version, description, and input_schema."""
-    result = []
-    # Core tools — always available
-    core_tools = [
+    """Return the model-facing basic tools and installed capabilities."""
+    result = [
         {"name": "ws_write", "type": "core", "version": "built-in",
          "description": "Write content to a file in the workspace.",
-         "input_schema": {"path": "string", "content": "string"}},
+         "input_schema": {"type": "object", "properties": {
+             "path": {"type": "string"}, "content": {"type": "string"}},
+             "required": ["path", "content"]}},
         {"name": "ws_list", "type": "core", "version": "built-in",
          "description": "List files in a workspace directory.",
-         "input_schema": {"path": "string (optional)"}},
+         "input_schema": {"type": "object", "properties": {
+             "path": {"type": "string"}}}},
         {"name": "search_capabilities", "type": "core", "version": "built-in",
          "description": "Search for installed tools by keyword.",
-         "input_schema": {"query": "string", "limit": "int (default 5)"}},
+         "input_schema": {"type": "object", "properties": {
+             "query": {"type": "string"}, "limit": {"type": "integer"}},
+             "required": ["query"]}},
         {"name": "submit_tool", "type": "core", "version": "built-in",
-         "description": "Submit a new or updated tool for validation and installation.",
-         "input_schema": {"manifest": "object", "code": "string"}},
-        {"name": "rollback_tool", "type": "core", "version": "built-in",
-         "description": "Roll back a tool to a previous healthy version.",
-         "input_schema": {"name": "string", "version": "string (optional)"}},
+         "description": "Validate and install a capability using the harness validation pipeline.",
+         "input_schema": {"type": "object", "properties": {
+             "manifest": {"type": "object"}, "code": {"type": "string"},
+             "dry_run": {"type": "boolean", "default": False}},
+             "required": ["manifest", "code"]}},
         {"name": "run_code", "type": "core", "version": "built-in",
-         "description": "Run a Python snippet in the sandbox (always-available fallback).",
-         "input_schema": {"code": "string", "timeout": "float (default 10)"}},
-        {"name": "list_available_tools", "type": "core", "version": "built-in",
-         "description": "List all available tools (core + installed capabilities) as JSON.",
-         "input_schema": {}},
+         "description": "Run a Python snippet in the sandbox using the workspace.",
+         "input_schema": {"type": "object", "properties": {
+             "code": {"type": "string"}, "timeout": {"type": "number"}},
+             "required": ["code"]}},
     ]
-    result.extend(core_tools)
     # Installed capabilities from registry
     registry = load_registry()
     tools = _scan_versioned(registry)
@@ -1133,8 +1134,14 @@ def submit_tool(manifest_data: dict, code: str = "", dry_run: bool = False) -> d
         return _result(False, "rejected")
 
     # Stage 2: Static checks (skip for workflows)
-    if not is_workflow and code:
-        stage = _static_check(code, manifest_data)
+    if not is_workflow:
+        if not isinstance(code, str) or not code.strip():
+            stage = {
+                "ok": False,
+                "details": ["Tool code is required for non-workflow capabilities"],
+            }
+        else:
+            stage = _static_check(code, manifest_data)
         stages.append({"name": "static_check", "ok": stage["ok"], "details": stage["details"]})
         if not stage["ok"]:
             return _result(False, "rejected")
@@ -1182,6 +1189,8 @@ def submit_tool(manifest_data: dict, code: str = "", dry_run: bool = False) -> d
 def execute(name: str, args: dict) -> dict:
     """Unified dispatcher for all operations. Never raises — always returns a dict."""
     try:
+        if name in _MODEL_BLOCKED_TOOLS:
+            return {"error": "tool_not_allowed"}
         if name == "ws_write":
             return _ws_write(args.get("path", ""), args.get("content", ""))
         elif name == "ws_list":

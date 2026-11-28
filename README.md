@@ -55,10 +55,18 @@ Every submitted tool passes through:
 - **CREATE** — build a new tool from scratch
 - Workflow tools use `kind: "workflow"` with step references (`$input.<field>`, `$steps.<id>.<field>`)
 
+The agent receives the available harness tools and installed capability schemas for
+each task, searches capabilities before acting, and decides for itself whether to
+reuse, compose, use a basic tool, or create a capability. Users do not need to ask it
+to create one: when a task reveals a missing operation worth reusing, the agent can
+submit it through the validation pipeline. Accepted submissions are versioned,
+registered, and logged; simple one-off tasks can use the existing basic tools instead.
+
 ### Step 5: Sandbox Hardening
 - Windows-safe subprocess sandbox with `SYSTEMROOT` env handling
 - Optional Docker backend (documented, plain subprocess is default)
 - Defense-in-depth: tools never imported into harness process
+- Model-facing built-ins include workspace tools, capability search, sandboxed code, and validated capability submission; rollback and registry introspection remain unavailable
 
 ## Quick Start
 
@@ -179,7 +187,7 @@ All routed through `execute(name, args)`:
 | `ws_list(path)` | List workspace directory contents |
 | `search_capabilities(query, limit)` | Search the tool registry by keyword |
 | `submit_tool(manifest, code)` | Submit a new/updated tool for validation |
-| `rollback_tool(name, version)` | Revert a tool to a previous healthy version |
+| `rollback_tool(name, version)` | Harness-internal rollback to a previous healthy version |
 | `run_code(code, timeout)` | Run arbitrary Python in sandbox (always-available fallback) |
 
 ## Testing

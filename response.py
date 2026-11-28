@@ -37,8 +37,12 @@ def _ask_gemini(
                 for part in content
                 if isinstance(part, dict) and isinstance(part.get("text"), str)
             )
+        elif content is None:
+            content = ""
         elif not isinstance(content, str):
             content = str(content)
+        if not content.strip():
+            continue
         turns.append(
             {
                 "type": "model_output" if role == "assistant" else "user_input",
@@ -46,8 +50,11 @@ def _ask_gemini(
             }
         )
 
+    if not turns:
+        raise ValueError("Gemini Interactions requires at least one non-empty message.")
+
     model_name = (model or "gemini-flash-lite-latest").removeprefix("models/")
-    payload = {"model": model_name, "input": turns or "", "store": False}
+    payload = {"model": model_name, "input": turns, "store": False}
     if system:
         payload["system_instruction"] = system
     if generation_config:
