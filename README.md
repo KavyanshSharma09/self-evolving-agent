@@ -1,8 +1,8 @@
 # Self-Evolving Capability-Based AI Agent
 
-An AI agent that starts with minimal tools and **grows its own library** of reusable "capability tools." For each task, the agent searches its capability registry and chooses one of four operations: **REUSE**, **COMPOSE**, **ADAPT**, or **CREATE**. The core architecture never gets more complex as capabilities grow — new abilities are new folders in the tool codebase, never new code in the agent or harness.
+An AI agent that starts with minimal tools and **grows its own library** of reusable "capability tools." For each task, the agent searches its capability registry and chooses one of four operations: **REUSE**, **COMPOSE**, **ADAPT**, or **CREATE**. The trusted master remains in control of the live registry; an experimental isolated worker can run against its own disposable project copy and return a patch for review.
 
-## Architecture
+## Core Agent Architecture
 
 Three independent blocks, loosely coupled:
 
@@ -21,9 +21,12 @@ Three independent blocks, loosely coupled:
 └─────────────┘                               └─────────────┘
 ```
 
-1. **LLM + Agent** — Reasoning, planning, capability assessment. Produces JSON actions only.
-2. **Harness** — The ONLY component that touches the tool codebase. Handles discovery, execution, validation, versioning, health tracking, and registry updates.
-3. **Tool Codebase** — Versioned tool folders, manifests, and `registry.json`. Written only by the harness.
+1. **LLM + Agent** — Plans tasks and selects actions using the JSON protocol.
+2. **Harness** — The trusted master harness handles capability discovery, execution, validation, versioning, health tracking, and live registry updates.
+3. **Tool Codebase** — Versioned tool folders, manifests, and `registry.json`. The live master registry is changed only through the harness and its review process.
+
+The optional worker design and its current implementation status are described in
+[Isolated Worker Architecture and Design](#isolated-worker-architecture-and-design).
 
 ## Key Features
 
@@ -46,7 +49,7 @@ Every submitted tool passes through:
 - Input/output schema validation before and after each call
 - Automatic fallback to healthy older versions on crash
 - Quarantine after 3 consecutive failures (hidden from search)
-- `rollback_tool()` and `run_code()` core tools for recovery
+- `run_code()` is the always-available sandboxed code tool; rollback is harness-internal
 
 ### Step 4: Four Operations + Workflow Composition
 - **REUSE** — existing tool fits the task
@@ -90,6 +93,90 @@ not executable by the agent.
 - Model-facing built-ins include workspace tools, capability search, sandboxed code,
   and validated capability submission; rollback and registry introspection remain unavailable
 
+## Isolated Worker Architecture and Design
+
+The worker is an optional, in-progress path for tasks that need to evolve or test the
+agent harness and tools. The trusted master stays unchanged: it creates a fresh
+baseline and mutable worker copy, launches the worker in Docker, and keeps the returned
+changes as a patch for a person to review. The worker may change its own copied
+harness, tools, and workspace; it does not receive a mount of the live project.
+
+```mermaid
+flowchart LR
+    U[User] --> M[Trusted master CLI and agent loop]
+    M --> H[Master harness and live capabilities]
+    M --> R[Worker runner]
+    R --> B[Baseline copy]
+    R --> C[Mutable worker copy]
+    C --> W[Worker container]
+    W -->|scoped model and event requests| G[Private relay]
+    G --> X[Per-run exchange directory]
+    X <--> HB[Host broker using response.py]
+    HB --> P[Configured model provider]
+    HB --> E[Persisted run record and events]
+    R --> D[Host-computed diff and patch]
+    E -. planned read-only view .-> O[Local observer]
+    D --> V[Manual review and application]
+```
+
+The worker-to-relay connection is limited to a per-run internal Docker network. The
+relay has no provider credentials; it exchanges bounded requests with the trusted
+host broker through that run's mounted exchange directory. The host broker calls the
+existing `response.py` client, so provider credentials remain on the host. The worker
+gets only a scoped run token and gateway address. Worker events contain concise
+progress/tool/validation summaries, not private chain-of-thought or unrestricted
+transcripts.
+
+### Implemented now
+
+- `worker_runner.run_worker_task()` creates separate `baseline` and `worker` trees
+  under `.agent_worker_runs/<run-id>/`, runs the worker in Docker, and computes
+  added/modified/deleted files and a patch on the host.
+- The copy step excludes known secret files such as `.env` files and private-key
+  extensions, plus `.git`, `.junie`, virtual environments, caches, logs, and other
+  transient directories. Copy size and run-retention limits are enforced. This is
+  not a general secret scanner: do not keep secrets in files that could be copied.
+- `Dockerfile.worker` and `Dockerfile.gateway` provide pinned Python images. The
+  worker and relay use non-root identities, read-only container roots, dropped
+  capabilities, `no-new-privileges`, resource/PID limits, and no Docker socket.
+- `sandbox.py` creates and verifies a run-specific internal bridge network, checks
+  relay reachability and blocked public egress, and fails closed if Docker or those
+  checks are unavailable. The worker copy is its only writable project mount.
+- `worker_gateway.py` provides authenticated, run-scoped model and event endpoints.
+  The host broker validates and bounds requests, calls `response.py`, redacts
+  sensitive-looking text, and persists ordered structured events. Run records,
+  events, source copies, and `changes.patch` are stored under the ignored
+  `.agent_worker_runs/` directory.
+
+### Still planned
+
+- `main.py` does not yet classify harness-evolution tasks or route them to the
+  worker; its existing CLI continues to run the master agent path. The worker runner
+  is currently a Python API, not an integrated user workflow.
+- There is no observer web server or page yet. The design is a loopback-only,
+  read-only page available after a run, with an ordered timeline and a file explorer
+  for baseline/current contents and full diffs. Live streaming is not required.
+- The observer will expose the host-computed patch for review only. It will not
+  apply patches or approve/promote capabilities automatically; a person must review
+  and apply any accepted changes.
+
+### Intended workflow
+
+1. The master keeps ordinary workspace tasks on its existing agent path and routes
+   harness/tool-evolution tasks to a fresh worker copy once that integration is built.
+2. The worker inspects and changes its copy, uses the brokered model interface, and
+   reports safe progress and lifecycle events.
+3. After the worker exits, the host records the result and calculates the authoritative
+   baseline-to-worker diff and patch.
+4. The observer presents the timeline and changed-file views. The user reviews the
+   patch and decides whether to apply it outside the worker; no automatic promotion
+   occurs.
+
+Until task routing and the observer are implemented, this is a partial worker runtime,
+not an end-to-end harness-evolution feature. Docker networking and host reachability
+can vary by platform; worker startup must remain fail-closed if the required boundary
+cannot be verified.
+
 ## Quick Start
 
 ### Prerequisites
@@ -111,17 +198,33 @@ pip install openai python-dotenv jsonschema pytest tree-sitter tree-sitter-pytho
 ```
 
 ### Configuration
-Create a `.env` file in the project root:
+Create a `.env` file in the project root and configure one provider.
+
+For an OpenAI-compatible provider:
 ```
 API_KEY=your_api_key_here
 BASE_URL=your_api_base_url_here
+MODEL=your_model_name
 USE_DOCKER=true
 ```
 
+For Gemini, use these settings instead:
+```
+GEMINI_API_KEY=your_gemini_api_key_here
+GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta
+MODEL=gemini-flash-lite-latest
+USE_DOCKER=true
+```
+Keep `.env` out of version control and never place provider keys in worker copies or
+task/workspace content.
+
 ### Running the Agent
 ```bash
+# Run the interactive agent
+python main.py
+
 # Run with a specific task
-python run_agent_dynamic.py "Your task description here"
+python main.py "Your task description here"
 
 # Run the evaluation script
 python eval.py
@@ -138,11 +241,22 @@ self-evolving-agent/
 ├── harness.py              # Core: versioned storage, registry, validation, health tracking
 ├── sandbox.py              # Hardened Docker and best-effort subprocess execution
 ├── protocol.py             # JSON protocol parser and system prompt builder
-├── response.py             # LLM client (OpenAI-compatible)
+├── response.py             # Host-side model client (Gemini and OpenAI-compatible)
+├── main.py                 # Master CLI entry point
+├── worker_runner.py        # Disposable worker copies and host-computed patches
+├── worker_gateway.py       # Private relay endpoints and host-side broker
+├── Dockerfile.worker       # Pinned, restricted worker image
+├── Dockerfile.gateway      # Credential-free relay image
+├── requirements-worker.txt # Pinned worker runtime dependencies
+├── observer_server.py      # Planned loopback read-only observer (not implemented)
+├── observer/               # Planned browser UI (not implemented)
+├── .agent_worker_runs/     # Ignored per-run copies, records, events, and patches
 ├── eval.py                 # Evaluation script with ~10 tasks
 ├── logs/                   # Validation logs (JSON lines, auto-generated)
 │   └── validation.json     # Every submit_tool run with stages and outcomes
-├── run_agent_dynamic.py    # Entry point for running the agent
+├── test_worker_runner.py   # Worker-copy and lifecycle coverage
+├── test_worker_gateway.py  # Relay, broker, event, and authorization coverage
+├── test_sandbox_isolation.py # Docker sandbox isolation coverage
 ├── capability_registry.py  # (Deprecated) absorbed into harness.py
 ├── tools/
 │   ├── registry.json       # Atomic registry of all tools
@@ -151,10 +265,13 @@ self-evolving-agent/
 │           ├── manifest.json
 │           └── main.py
 ├── workspace/              # Agent's working directory
-├── test_step1.py           # Tests for Step 1 (36 tests)
-├── test_steps2to5.py       # Tests for Steps 2-5 (19 tests)
 └── .gitignore
 ```
+
+The worker runner is not selected by `main.py` yet. Before calling
+`worker_runner.run_worker_task()` from Python, build the image tags expected by
+`sandbox.py` and ensure the host has a working provider configuration. There is no
+standalone worker command or observer page at this stage.
 
 ## Tool Format
 
@@ -210,7 +327,7 @@ All routed through `execute(name, args)`:
 | `ws_list(path)` | List workspace directory contents |
 | `search_capabilities(query, limit)` | Search the tool registry by keyword |
 | `submit_tool(manifest, code)` | Submit a new/updated tool for validation |
-| `rollback_tool(name, version)` | Harness-internal rollback to a previous healthy version |
+| `rollback_tool(name, version)` | Harness-internal rollback; not exposed as a model-facing tool |
 | `run_code(code, timeout)` | Run arbitrary Python in sandbox (always-available fallback) |
 
 ## Testing
@@ -221,9 +338,8 @@ The test suite uses scripted tests and does not require a live API key:
 # Run all tests, including sandbox and regression coverage
 pytest -q
 
-# Run specific test files
-pytest test_step1.py -v          # Step 1: 36 tests
-pytest test_steps2to5.py -v      # Steps 2-5: 19 tests
+# Run focused worker and isolation tests
+pytest test_worker_runner.py test_worker_gateway.py test_sandbox_isolation.py -q
 ```
 
 ### Test Coverage
@@ -280,7 +396,7 @@ tail -n 20 logs/validation.json | python -m json.tool
 3. **Registry stays valid JSON** — atomic writes via `os.replace()`
 4. **Immutable versions** — never edit an installed version in place
 5. **Harness interface doesn't change** — new tools don't require harness modifications
-6. **No `ws_read` core tool** — the agent must create its own file-reading tool
+6. **No dedicated `ws_read` core tool** — `ws_list` lists workspace paths; `run_code` can read workspace files
 
 ## Security Notes
 
