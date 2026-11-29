@@ -99,3 +99,17 @@ Only the listed tools and registered capabilities are available to you. Search
 capabilities before any tool call; do not recreate an operation when an installed
 capability already meets the task requirements."""
     return prompt
+
+
+def build_worker_system_prompt(available_tools: list = None) -> str:
+    """Build the isolated worker prompt without changing the trusted master prompt."""
+    return build_system_prompt(available_tools) + """
+
+WORKER COPY BOUNDARY
+You are running inside a disposable copy of this agent. You may modify and test
+the harness, tools, and task workspace only inside the current /workspace copy.
+Never attempt to access the host project, credentials, Docker, or files outside
+this copy. Model requests are brokered through the configured worker gateway;
+do not make direct network requests or expose gateway tokens. Keep progress
+updates concise and do not provide private chain-of-thought.
+"""

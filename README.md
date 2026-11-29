@@ -75,7 +75,13 @@ not executable by the agent.
   read-only container root
 - Docker executions save recoverable workspace snapshots under
   `.agent_workspace_backups/<workspace-name>/` before tools run; this is recovery
-  support, not a substitute for isolation or a separate backup strategy
+  support, not a substitute for isolation or a separate backup strategy. Retention is
+  limited to 10 snapshots per workspace, and each snapshot is limited to 256 MiB and
+  10,000 uncompressed regular files; an oversized workspace is not run in Docker mode
+- Candidate code examples run against disposable copies of regular workspace files;
+  symlinks are excluded and validation-side changes are discarded
+- Workflow manifests require input/output schemas, valid registered tool references,
+  valid input/output templates, and an acyclic dependency graph
 - Defense-in-depth: tools never imported into harness process
 - The subprocess fallback is best-effort, not a security boundary; do not use it to
   run untrusted tools
@@ -120,8 +126,8 @@ python run_agent_dynamic.py "Your task description here"
 # Run the evaluation script
 python eval.py
 
-# Run the test suite
-pytest test_step1.py test_steps2to5.py -v
+# Run the full test suite
+pytest -q
 ```
 
 ## Project Structure
@@ -209,11 +215,11 @@ All routed through `execute(name, args)`:
 
 ## Testing
 
-The test suite uses a scripted fake LLM — no API key required:
+The test suite uses scripted tests and does not require a live API key:
 
 ```bash
-# Run all tests
-pytest test_step1.py test_steps2to5.py -v
+# Run all tests, including sandbox and regression coverage
+pytest -q
 
 # Run specific test files
 pytest test_step1.py -v          # Step 1: 36 tests
@@ -237,18 +243,15 @@ pytest test_steps2to5.py -v      # Steps 2-5: 19 tests
 
 ## Evaluation
 
-Run `eval.py` to measure the agent's performance across 10 related tasks:
+Run `eval.py` to exercise deterministic harness scenarios in a temporary codebase:
+it does not run an LLM or measure the model's operation choices.
 
 ```bash
 python eval.py
 ```
 
-**Key metrics:**
-- Operation used per task (CREATE/REUSE/COMPOSE/ADAPT/run_code)
-- Tools created and reused
-- Rejected submissions
-- Fallbacks triggered
-- **Reuse rate** — how often the agent reuses instead of recreating
+The summary reports successful tool submissions and reuse calls, rejected
+submissions, and a fallback exercised by deliberately failing the active version.
 
 ## Validation Logging
 
@@ -281,19 +284,24 @@ tail -n 20 logs/validation.json | python -m json.tool
 
 ## Security Notes
 
-### Workspace Confinement
+### Validation and Workspace Access
 
-All tools and `run_code` snippets are **confined to the workspace directory**. The
-sandbox wrapper intercepts `open()`, `os.open()`, and `pathlib.Path` file operations,
-raising `PermissionError` if any path resolves outside the workspace. This prevents
-tools from reading sensitive files like `.env` or system files.
+Candidate validation examples run against a temporary copy of regular files from the
+workspace; symlinks are omitted and changes to that copy are discarded. Normal Docker
+tool runs still mount the configured workspace read/write, so tools can change or
+delete its contents. Snapshots are recoverable archives, not automatic rollback.
 
 ### Subprocess Sandbox
 
-The plain `subprocess.run()` sandbox is **defense-in-depth**, not a real security
-boundary. It provides timeout protection, process isolation, and workspace confinement,
-but does not prevent network access or other system calls. For stronger isolation,
-the optional Docker backend can be implemented.
+The subprocess fallback is **best-effort and not a security boundary**. Python-level
+wrappers and static checks do not comprehensively restrict filesystem, process, or
+network access. Docker mode is implemented and applies OS/container restrictions, but
+is not a guarantee against every container escape; use it for untrusted capabilities
+and keep important data outside the writable workspace.
+
+If `tools/registry.json` is unreadable or corrupt, the harness now stops rather than
+silently replacing it with an empty registry. Preserve and repair the registry file
+before restarting the agent.
 
 ## License
 

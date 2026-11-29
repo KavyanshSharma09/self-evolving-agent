@@ -14,13 +14,17 @@ This provides two execution backends:
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 import zipfile
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 try:
     from dotenv import load_dotenv
@@ -33,6 +37,13 @@ DOCKER_IMAGE = (
     "python:3.12-slim@sha256:"
     "5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
 )
+WORKER_IMAGE = "self-evolving-agent-worker:0.1.0"
+GATEWAY_IMAGE = "self-evolving-agent-gateway:0.1.0"
+WORKER_MAX_TIMEOUT = 1800
+WORKER_OUTPUT_LIMIT = 65536
+MAX_WORKSPACE_BACKUPS = 10
+MAX_WORKSPACE_SNAPSHOT_BYTES = 256 * 1024 * 1024
+MAX_WORKSPACE_SNAPSHOT_FILES = 10000
 
 
 # ---------------------------------------------------------------------------
@@ -142,7 +153,7 @@ def is_docker_available() -> bool:
 
 
 def _backup_workspace(cwd) -> pathlib.Path:
-    """Create a recoverable snapshot beside a persistent execution workspace."""
+    """Create a bounded, recoverable snapshot beside a persistent workspace."""
     if not cwd:
         return None
 
@@ -154,15 +165,31 @@ def _backup_workspace(cwd) -> pathlib.Path:
     backup_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     backup_path = backup_dir / f"snapshot-{timestamp}-{uuid.uuid4().hex[:8]}.zip"
+    files = [
+        path for path in workspace.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    ]
+    if len(files) > MAX_WORKSPACE_SNAPSHOT_FILES:
+        raise ValueError(
+            f"Workspace snapshot exceeds the {MAX_WORKSPACE_SNAPSHOT_FILES}-file limit"
+        )
+    total_size = sum(path.stat().st_size for path in files)
+    if total_size > MAX_WORKSPACE_SNAPSHOT_BYTES:
+        raise ValueError(
+            f"Workspace snapshot exceeds the {MAX_WORKSPACE_SNAPSHOT_BYTES}-byte limit"
+        )
 
     try:
         with zipfile.ZipFile(backup_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            for path in workspace.rglob("*"):
-                if path.is_file() and not path.is_symlink():
-                    archive.write(path, path.relative_to(workspace).as_posix())
+            for path in files:
+                archive.write(path, path.relative_to(workspace).as_posix())
     except Exception:
         backup_path.unlink(missing_ok=True)
         raise
+
+    snapshots = sorted(backup_dir.glob("snapshot-*.zip"))
+    for stale_snapshot in snapshots[:-MAX_WORKSPACE_BACKUPS]:
+        stale_snapshot.unlink(missing_ok=True)
     return backup_path
 
 
@@ -424,6 +451,394 @@ def _run_raw_docker(entry, timeout: float = 10.0, cwd=None) -> dict:
         "stderr": proc.stderr[-3000:],
         "exit_code": proc.returncode,
     }
+
+
+# ---------------------------------------------------------------------------
+# Full-agent worker container
+# ---------------------------------------------------------------------------
+
+def _worker_network_name(run_id: str) -> str:
+    if not isinstance(run_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", run_id):
+        raise ValueError("Invalid worker run ID")
+    return f"agent-worker-{run_id}"
+
+
+def _gateway_target(gateway_url: str):
+    try:
+        parsed = urlsplit(gateway_url)
+        port = parsed.port
+    except (TypeError, ValueError):
+        return None
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname != "worker-gateway"
+        or port is None
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        return None
+    return parsed.hostname, port
+
+
+def _capture_process(command, timeout: float, output_limit: int = WORKER_OUTPUT_LIMIT):
+    """Run Docker while draining output into bounded in-memory tail buffers."""
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        return {"ok": False, "error": "docker_error", "detail": str(exc), "exit_code": 1}
+
+    buffers = {"stdout": bytearray(), "stderr": bytearray()}
+
+    def drain(name, stream):
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            buffer = buffers[name]
+            buffer.extend(chunk)
+            if len(buffer) > output_limit:
+                del buffer[:-output_limit]
+
+    readers = [
+        threading.Thread(target=drain, args=(name, stream), daemon=True)
+        for name, stream in (("stdout", process.stdout), ("stderr", process.stderr))
+    ]
+    for reader in readers:
+        reader.start()
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        for reader in readers:
+            reader.join(timeout=2)
+        return {
+            "ok": False,
+            "error": "timeout",
+            "detail": f"worker exceeded {timeout} seconds",
+            "exit_code": process.returncode,
+            "stdout": buffers["stdout"].decode("utf-8", errors="replace"),
+            "stderr": buffers["stderr"].decode("utf-8", errors="replace"),
+        }
+    for reader in readers:
+        reader.join(timeout=2)
+
+    stdout = buffers["stdout"].decode("utf-8", errors="replace")
+    stderr = buffers["stderr"].decode("utf-8", errors="replace")
+    return {
+        "ok": process.returncode == 0,
+        "error": None if process.returncode == 0 else "worker_failed",
+        "detail": stderr[-3000:] if process.returncode else "",
+        "exit_code": process.returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+    }
+
+
+def _inspect_worker_network(docker_bin: str, network_name: str) -> bool:
+    try:
+        inspected = subprocess.run(
+            [docker_bin, "network", "inspect", network_name],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        data = json.loads(inspected.stdout) if inspected.returncode == 0 else None
+        network = data[0] if isinstance(data, list) and data else None
+        labels = network.get("Labels", {}) if isinstance(network, dict) else {}
+        return bool(
+            isinstance(network, dict)
+            and network.get("Internal") is True
+            and network.get("Driver") == "bridge"
+            and isinstance(labels, dict)
+            and labels.get("com.self-evolving-agent.worker") == "true"
+        )
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return False
+
+
+def create_worker_network(run_id: str) -> dict:
+    """Create and verify a run-specific internal bridge for worker/relay traffic."""
+    try:
+        network_name = _worker_network_name(run_id)
+    except ValueError as exc:
+        return {"ok": False, "error": "invalid_run_id", "detail": str(exc)}
+    docker_bin = shutil.which("docker")
+    if not docker_bin or not is_docker_available():
+        return {"ok": False, "error": "docker_unavailable", "detail": "Docker CLI or daemon is not reachable"}
+    try:
+        created = subprocess.run(
+            [
+                docker_bin, "network", "create", "--driver", "bridge", "--internal",
+                "--label", "com.self-evolving-agent.worker=true", network_name,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": "worker_network_unavailable", "detail": str(exc)}
+    if created.returncode != 0:
+        return {"ok": False, "error": "worker_network_unavailable", "detail": "Could not create a unique internal Docker network"}
+    if not _inspect_worker_network(docker_bin, network_name):
+        try:
+            subprocess.run(
+                [docker_bin, "network", "rm", network_name],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return {"ok": False, "error": "worker_network_unverified", "detail": "Docker did not confirm an internal bridge network"}
+    return {"ok": True, "network_name": network_name}
+
+
+def remove_worker_network(run_id: str) -> bool:
+    """Remove a run-specific network; never remove a caller-selected network."""
+    try:
+        network_name = _worker_network_name(run_id)
+    except ValueError:
+        return False
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return False
+    try:
+        result = subprocess.run(
+            [docker_bin, "network", "rm", network_name],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def start_worker_gateway(run_id: str, network_name: str, exchange_dir: str, run_token: str) -> dict:
+    """Start the trusted, credential-free relay on a per-run internal network."""
+    try:
+        expected_network = _worker_network_name(run_id)
+    except ValueError as exc:
+        return {"ok": False, "error": "invalid_run_id", "detail": str(exc)}
+    docker_bin = shutil.which("docker")
+    if not docker_bin or not is_docker_available():
+        return {"ok": False, "error": "docker_unavailable", "detail": "Docker CLI or daemon is not reachable"}
+    if network_name != expected_network or not _inspect_worker_network(docker_bin, network_name):
+        return {"ok": False, "error": "worker_network_unverified", "detail": "Relay requires this run's verified internal network"}
+    if not isinstance(run_token, str) or not 32 <= len(run_token) <= 256:
+        return {"ok": False, "error": "gateway_auth_invalid", "detail": "Invalid scoped relay token"}
+    exchange_path = pathlib.Path(exchange_dir)
+    if exchange_path.is_symlink():
+        return {"ok": False, "error": "gateway_exchange_invalid", "detail": "Run exchange directory is unavailable"}
+    exchange = exchange_path.resolve()
+    if not exchange.is_dir():
+        return {"ok": False, "error": "gateway_exchange_invalid", "detail": "Run exchange directory is unavailable"}
+    container_name = f"agent-gateway-{run_id}"
+    command = [
+        docker_bin, "run", "--detach", "--rm", "--init",
+        "--name", container_name,
+        "--label", "com.self-evolving-agent.worker-gateway=true",
+        "--label", f"com.self-evolving-agent.run-id={run_id}",
+        "--network", network_name, "--network-alias", "worker-gateway",
+        "--memory", "128m", "--cpus", "0.25", "--pids-limit", "32",
+        "--user", "65534:65534", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges:true", "--read-only",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m",
+        "-v", f"{exchange}:/exchange:rw",
+        "-e", f"WORKER_RUN_ID={run_id}",
+        "-e", f"WORKER_RUN_TOKEN={run_token}",
+        "-e", "WORKER_EXCHANGE_DIR=/exchange",
+        "-e", "WORKER_GATEWAY_PORT=8765",
+        GATEWAY_IMAGE,
+    ]
+    try:
+        launched = subprocess.run(
+            command, capture_output=True, text=True, timeout=20, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": "gateway_unavailable", "detail": str(exc)}
+    if launched.returncode != 0:
+        return {"ok": False, "error": "gateway_unavailable", "detail": "Could not start the private relay container"}
+
+    probe = [
+        docker_bin, "run", "--rm", "--network", network_name,
+        "--memory", "128m", "--cpus", "0.25", "--pids-limit", "32",
+        "--user", "65534:65534", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges:true", "--read-only",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m",
+        WORKER_IMAGE, "-c",
+        "import socket; socket.create_connection(('worker-gateway', 8765), timeout=1).close()",
+    ]
+    for _ in range(30):
+        result = _capture_process(probe, timeout=5, output_limit=4096)
+        if result.get("ok"):
+            return {"ok": True, "container_name": container_name}
+        time.sleep(0.2)
+    stop_worker_gateway(run_id)
+    return {"ok": False, "error": "gateway_unavailable", "detail": "Private relay did not become reachable"}
+
+
+def stop_worker_gateway(run_id: str) -> bool:
+    """Stop only the trusted relay named for this validated run ID."""
+    try:
+        _worker_network_name(run_id)
+    except ValueError:
+        return False
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return False
+    try:
+        result = subprocess.run(
+            [docker_bin, "rm", "--force", f"agent-gateway-{run_id}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _worker_network_preflight(docker_bin: str, network_name: str, gateway):
+    """Prove this network blocks public egress while the private relay is reachable."""
+    host, port = gateway
+    probe = (
+        "import socket, sys\n"
+        "blocked = True\n"
+        "try:\n"
+        "    socket.create_connection(('1.1.1.1', 443), timeout=2).close()\n"
+        "    blocked = False\n"
+        "except OSError:\n"
+        "    pass\n"
+        "if not blocked:\n"
+        "    sys.exit(41)\n"
+        f"socket.create_connection(({host!r}, {port}), timeout=3).close()\n"
+    )
+    command = [
+        docker_bin, "run", "--rm", "--network", network_name,
+        "--memory", "128m", "--cpus", "0.25", "--pids-limit", "32",
+        "--user", "65534:65534", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges:true", "--read-only",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m",
+        WORKER_IMAGE, "-c", probe,
+    ]
+    return _capture_process(command, timeout=15, output_limit=4096)
+
+
+def _worker_container_command(
+    docker_bin: str,
+    network_name: str,
+    work_dir: str,
+    run_id: str,
+    task: str,
+    gateway_url: str,
+    run_token: str,
+):
+    bootstrap = (
+        "import runpy,sys; "
+        "sys.path.insert(0,'/workspace'); "
+        "sys.argv=['/workspace/main.py']+sys.argv[1:]; "
+        "runpy.run_path('/workspace/main.py',run_name='__main__')"
+    )
+    return [
+        docker_bin, "run", "--rm", "--init",
+        "--network", network_name,
+        "--memory", "1024m", "--cpus", "1.0", "--pids-limit", "128",
+        "--user", "65534:65534", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges:true", "--read-only",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=128m",
+        "-v", f"{work_dir}:/workspace:rw", "-w", "/workspace",
+        "-e", f"WORKER_RUN_ID={run_id}",
+        "-e", f"WORKER_GATEWAY_URL={gateway_url}",
+        "-e", f"WORKER_RUN_TOKEN={run_token}",
+        WORKER_IMAGE, "-c", bootstrap, task,
+    ]
+
+
+def run_worker_container(
+    work_dir: str,
+    task: str,
+    run_id: str,
+    gateway_url: str,
+    run_token: str,
+    timeout: float = 1800,
+    network_name: str | None = None,
+) -> dict:
+    """Run a full agent from its disposable copy; never use the subprocess fallback."""
+    try:
+        expected_network = _worker_network_name(run_id)
+    except ValueError as exc:
+        return {"ok": False, "error": "invalid_run_id", "detail": str(exc)}
+    gateway = _gateway_target(gateway_url)
+    if gateway is None or not isinstance(run_token, str) or not run_token or len(run_token) > 256:
+        return {
+            "ok": False,
+            "error": "gateway_unavailable",
+            "detail": "A valid private gateway URL and scoped run token are required",
+        }
+    if not isinstance(task, str) or not task.strip() or len(task) > 20000 or "\0" in task:
+        return {"ok": False, "error": "invalid_task", "detail": "Task must be non-empty and at most 20000 characters"}
+    if not isinstance(timeout, (int, float)) or timeout <= 0 or timeout > WORKER_MAX_TIMEOUT:
+        return {"ok": False, "error": "invalid_timeout", "detail": "Worker timeout is outside the allowed limit"}
+    worker_dir = pathlib.Path(work_dir).resolve()
+    if not worker_dir.is_dir() or worker_dir.is_symlink():
+        return {"ok": False, "error": "invalid_worker_copy", "detail": "Worker copy directory is unavailable"}
+
+    docker_bin = shutil.which("docker")
+    if not docker_bin or not is_docker_available():
+        return {"ok": False, "error": "docker_unavailable", "detail": "Docker CLI or daemon is not reachable"}
+
+    owns_network = network_name is None
+    if network_name is not None and network_name != expected_network:
+        return {"ok": False, "error": "invalid_worker_network", "detail": "Network must be scoped to this run"}
+    try:
+        if owns_network:
+            created = create_worker_network(run_id)
+            if not created.get("ok"):
+                return created
+            network_name = created["network_name"]
+        else:
+            network_name = expected_network
+            if not _inspect_worker_network(docker_bin, network_name):
+                return {"ok": False, "error": "worker_network_unverified", "detail": "Docker did not confirm this run's internal bridge network"}
+        preflight = _worker_network_preflight(docker_bin, network_name, gateway)
+        if not preflight.get("ok"):
+            probe_detail = preflight.get("stderr", "").strip()
+            return {
+                "ok": False,
+                "error": "worker_network_unverified",
+                "detail": (
+                    "Gateway reachability or blocked public egress could not be verified"
+                    + (f": {probe_detail[-1000:]}" if probe_detail else "")
+                ),
+            }
+        command = _worker_container_command(
+            docker_bin,
+            network_name,
+            str(worker_dir),
+            run_id,
+            task,
+            gateway_url,
+            run_token,
+        )
+        return _capture_process(command, timeout=float(timeout) + 10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": "docker_error", "detail": str(exc)}
+    finally:
+        if owns_network and network_name:
+            remove_worker_network(run_id)
 
 
 # ---------------------------------------------------------------------------

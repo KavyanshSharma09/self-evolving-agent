@@ -45,6 +45,11 @@ tools_created_by_model/
 
 # Runtime registry (regenerated on first load)
 tools/registry.json
+tools/_pending_review/
+
+# Recoverable workspace snapshots created before Docker tool runs
+.agent_workspace_backups/
+.agent_worker_runs/
 
 # Validation logs (observability)
 logs/

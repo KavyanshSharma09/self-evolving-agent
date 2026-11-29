@@ -104,6 +104,10 @@ def _semver_compare(v1: str, v2: str) -> int:
 # Registry — atomic read/write
 # ---------------------------------------------------------------------------
 
+class RegistryLoadError(RuntimeError):
+    """Raised when the registry exists but cannot be safely loaded."""
+
+
 def _default_registry_entry():
     """Return a default registry entry for a new tool."""
     return {
@@ -120,13 +124,20 @@ def _default_registry_entry():
 
 
 def load_registry() -> dict:
-    """Load the tool registry from tools/registry.json. Returns empty dict if missing."""
-    if REGISTRY_PATH.is_file():
-        try:
-            return json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return {}
-    return {}
+    """Load the registry; fail closed rather than treating corruption as an empty registry."""
+    if not REGISTRY_PATH.exists():
+        return {}
+    try:
+        registry = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise RegistryLoadError(
+            f"Tool registry at {REGISTRY_PATH} is unreadable or corrupt; it was left unchanged"
+        ) from exc
+    if not isinstance(registry, dict):
+        raise RegistryLoadError(
+            f"Tool registry at {REGISTRY_PATH} must contain a JSON object; it was left unchanged"
+        )
+    return registry
 
 
 def save_registry(registry: dict) -> None:
@@ -740,43 +751,51 @@ def _validate_manifest(manifest: dict, registry: dict) -> dict:
     version = manifest.get("version", "")
     description = manifest.get("description", "")
 
-    if not tool_name or not re.match(r"^[a-z][a-z0-9_]*$", tool_name):
+    if not isinstance(tool_name, str) or not re.match(r"^[a-z][a-z0-9_]*$", tool_name):
         details.append(f"Invalid tool name: {tool_name}")
-    if not _SEMVER_RE.match(version):
+    if not isinstance(version, str) or not _SEMVER_RE.match(version):
         details.append(f"Invalid version: {version}")
-    if len(description) < 10:
+    if not isinstance(description, str) or len(description) < 10:
         details.append("Description must be at least 10 characters")
     is_workflow = manifest.get("kind") == "workflow"
-    if not is_workflow:
-        if "input_schema" not in manifest:
-            details.append("Missing input_schema")
-        if "output_schema" not in manifest:
-            details.append("Missing output_schema")
-        # Validate that schemas are proper JSON Schema
-        for key in ("input_schema", "output_schema"):
-            schema = manifest.get(key)
-            if schema is None:
+    for key in ("input_schema", "output_schema"):
+        if key not in manifest:
+            details.append(f"Missing {key}")
+            continue
+        schema = manifest.get(key)
+        if not isinstance(schema, dict):
+            details.append(f"{key} must be a JSON Schema object")
+            continue
+        if Draft7Validator is not None:
+            try:
+                Draft7Validator.check_schema(schema)
+            except Exception as exc:
+                details.append(f"{key} is not a valid JSON Schema: {exc}")
                 continue
-            if Draft7Validator is not None:
-                try:
-                    Draft7Validator.check_schema(schema)
-                except SchemaError as e:
-                    details.append(f"{key} is not a valid JSON Schema: {e.message}")
-                    continue
-            if "type" not in schema:
-                details.append(f'{key} needs a "type" (input_schema: "object" with "properties")')
-        # Require input_schema to be {"type": "object", "properties": {...}, "required": [...]}
-        ins = manifest.get("input_schema")
-        if isinstance(ins, dict) and not (ins.get("type") == "object" and isinstance(ins.get("properties"), dict)):
-            details.append('input_schema must look like {"type": "object", "properties": {...}, "required": [...]}')
+        if "type" not in schema:
+            details.append(f'{key} needs a "type"')
+    ins = manifest.get("input_schema")
+    if isinstance(ins, dict) and not (
+        ins.get("type") == "object" and isinstance(ins.get("properties"), dict)
+    ):
+        details.append('input_schema must look like {"type": "object", "properties": {...}, "required": [...]}')
+    if is_workflow:
+        outs = manifest.get("output_schema")
+        if isinstance(outs, dict) and not (
+            outs.get("type") == "object" and isinstance(outs.get("properties"), dict)
+        ):
+            details.append('Workflow output_schema must be an object schema with "properties"')
     examples = manifest.get("examples", [])
     if not is_workflow:
-        if not examples:
+        if not isinstance(examples, list) or not examples:
             details.append("At least 1 example required")
         elif len(examples) > 20:
             details.append("At most 20 examples allowed")
         else:
             for i, ex in enumerate(examples):
+                if not isinstance(ex, dict):
+                    details.append(f"Example {i} must be an object")
+                    continue
                 if "input" not in ex:
                     details.append(f"Example {i}: missing 'input'")
                 if "output" not in ex:
@@ -795,7 +814,12 @@ def _validate_manifest(manifest: dict, registry: dict) -> dict:
         manifest["permissions"] = {}
 
     # Version ordering
-    if tool_name and _SEMVER_RE.match(version) and tool_name in registry:
+    if (
+        isinstance(tool_name, str)
+        and isinstance(version, str)
+        and _SEMVER_RE.match(version)
+        and tool_name in registry
+    ):
         existing_versions = list(registry[tool_name].get("versions", {}).keys())
         if existing_versions:
             latest = sorted(existing_versions, key=lambda v: _semver_parse(v), reverse=True)[0]
@@ -806,19 +830,252 @@ def _validate_manifest(manifest: dict, registry: dict) -> dict:
 
     # Workflow validation
     if is_workflow:
-        steps = manifest.get("steps", [])
-        if not steps:
-            details.append("Workflow must have at least 1 step")
-        step_ids = set()
-        for s in steps:
-            sid = s.get("id", "")
-            if sid in step_ids:
-                details.append(f"Duplicate step id: {sid}")
-            step_ids.add(sid)
-            if s.get("tool") == tool_name:
-                details.append(f"Step '{sid}' references itself")
+        details.extend(_validate_workflow_manifest(manifest, registry))
 
     return {"ok": len(details) == 0, "details": details}
+
+
+def _registered_manifest(tool_name: str, registry: dict):
+    """Load the active manifest for a registry entry without trusting its contents."""
+    if not isinstance(tool_name, str) or not re.match(r"^[a-z][a-z0-9_]*$", tool_name):
+        return None
+    entry = registry.get(tool_name, {})
+    if not isinstance(entry, dict):
+        return None
+    version = entry.get("active")
+    if not isinstance(version, str) or not _SEMVER_RE.match(version):
+        return None
+    path = TOOLS_DIR / tool_name / version / "manifest.json"
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return manifest if isinstance(manifest, dict) else None
+
+
+def _workflow_reaches_or_cycles(tool_name, target_name, registry, visiting=None, visited=None):
+    """Detect an indirect dependency on the candidate or an existing workflow cycle."""
+    if tool_name == target_name:
+        return True
+    visiting = set() if visiting is None else visiting
+    visited = set() if visited is None else visited
+    if tool_name in visiting:
+        return True
+    if tool_name in visited:
+        return False
+    visiting.add(tool_name)
+    manifest = _registered_manifest(tool_name, registry)
+    if manifest and manifest.get("kind") == "workflow":
+        steps = manifest.get("steps", [])
+        if not isinstance(steps, list):
+            return True
+        for step in steps:
+            dependency = step.get("tool") if isinstance(step, dict) else None
+            if not isinstance(dependency, str) or dependency not in registry:
+                return True
+            if _workflow_reaches_or_cycles(
+                dependency, target_name, registry, visiting, visited
+            ):
+                return True
+    visiting.remove(tool_name)
+    visited.add(tool_name)
+    return False
+
+
+def _validate_workflow_references(value, input_fields, previous_steps, details, location):
+    if isinstance(value, str):
+        if value.startswith("$input."):
+            field = value[len("$input."):]
+            if not field or "." in field or field not in input_fields:
+                details.append(f"{location} references undeclared input field '{field}'")
+        elif value.startswith("$steps."):
+            parts = value.split(".")
+            if len(parts) not in (2, 3) or not parts[1] or (len(parts) == 3 and not parts[2]):
+                details.append(f"{location} has malformed step reference '{value}'")
+            elif parts[1] not in previous_steps:
+                details.append(f"{location} references unknown or forward step '{parts[1]}'")
+            elif len(parts) == 3:
+                output_schema = previous_steps[parts[1]]
+                output_fields = (
+                    output_schema.get("properties", {})
+                    if isinstance(output_schema, dict) else {}
+                )
+                if not isinstance(output_fields, dict) or parts[2] not in output_fields:
+                    details.append(
+                        f"{location} references undeclared output field '{parts[2]}'"
+                    )
+        return
+    if isinstance(value, dict):
+        for child in value.values():
+            _validate_workflow_references(
+                child, input_fields, previous_steps, details, location
+            )
+    elif isinstance(value, list):
+        for child in value:
+            _validate_workflow_references(
+                child, input_fields, previous_steps, details, location
+            )
+
+
+def _contains_workflow_reference(value):
+    if isinstance(value, str):
+        return value.startswith(("$input.", "$steps."))
+    if isinstance(value, dict):
+        return any(_contains_workflow_reference(child) for child in value.values())
+    if isinstance(value, list):
+        return any(_contains_workflow_reference(child) for child in value)
+    return False
+
+
+def _validate_workflow_template(value, schema, details, location):
+    """Validate literal template values while leaving dynamic references unresolved."""
+    schema = schema if isinstance(schema, dict) else {}
+    has_references = _contains_workflow_reference(value)
+
+    if isinstance(value, dict):
+        schema_type = schema.get("type")
+        allowed_types = schema_type if isinstance(schema_type, list) else [schema_type]
+        if schema_type is not None and "object" not in allowed_types:
+            details.append(f"{location} must match an object schema")
+            return
+        properties = schema.get("properties", {})
+        if not isinstance(properties, dict):
+            properties = {}
+        missing = set(schema.get("required", [])) - set(value)
+        if missing:
+            details.append(f"{location} is missing required fields: {sorted(missing)}")
+        if schema.get("additionalProperties") is False:
+            extra = set(value) - set(properties)
+            if extra:
+                details.append(f"{location} has undeclared fields: {sorted(extra)}")
+        if not has_references:
+            error = _schema_error(value, schema)
+            if error:
+                details.append(f"{location} violates its schema: {error}")
+            return
+        for key, child in value.items():
+            child_schema = properties.get(key, schema.get("additionalProperties", {}))
+            if child_schema is False:
+                continue
+            _validate_workflow_template(
+                child, child_schema, details, f"{location}.{key}"
+            )
+        return
+
+    if isinstance(value, list) and has_references:
+        schema_type = schema.get("type")
+        allowed_types = schema_type if isinstance(schema_type, list) else [schema_type]
+        if schema_type is not None and "array" not in allowed_types:
+            details.append(f"{location} must match an array schema")
+            return
+        item_schema = schema.get("items", {})
+        for index, child in enumerate(value):
+            _validate_workflow_template(
+                child, item_schema, details, f"{location}[{index}]"
+            )
+        return
+
+    if isinstance(value, str) and value.startswith(("$input.", "$steps.")):
+        return
+    error = _schema_error(value, schema)
+    if error:
+        details.append(f"{location} violates its schema: {error}")
+
+
+def _validate_workflow_manifest(manifest: dict, registry: dict) -> list:
+    details = []
+    steps = manifest.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return ["Workflow must have at least 1 step"]
+    if len(steps) > 64:
+        details.append("Workflow may contain at most 64 steps")
+
+    input_schema = manifest.get("input_schema", {})
+    input_fields = input_schema.get("properties", {}) if isinstance(input_schema, dict) else {}
+    if not isinstance(input_fields, dict):
+        input_fields = {}
+    output_schema = manifest.get("output_schema", {})
+    output_fields = output_schema.get("properties", {}) if isinstance(output_schema, dict) else {}
+    if not isinstance(output_fields, dict):
+        output_fields = {}
+
+    previous_steps = {}
+    step_ids = set()
+    dependencies = []
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            details.append(f"Workflow step {index} must be an object")
+            continue
+        step_id = step.get("id")
+        if not isinstance(step_id, str) or not re.match(r"^[a-z][a-z0-9_]*$", step_id):
+            details.append(f"Workflow step {index} has an invalid id")
+            continue
+        if step_id in step_ids:
+            details.append(f"Duplicate step id: {step_id}")
+            continue
+        step_ids.add(step_id)
+
+        tool_name = step.get("tool")
+        if not isinstance(tool_name, str) or not re.match(r"^[a-z][a-z0-9_]*$", tool_name):
+            details.append(f"Step '{step_id}' has an invalid tool name")
+            continue
+        if tool_name == manifest.get("name"):
+            details.append(f"Step '{step_id}' references itself")
+            continue
+        if tool_name not in registry:
+            details.append(f"Step '{step_id}' references unknown tool '{tool_name}'")
+            continue
+        registry_entry = registry[tool_name]
+        if not isinstance(registry_entry, dict):
+            details.append(f"Step '{step_id}' references tool '{tool_name}' with an invalid registry entry")
+            continue
+        if registry_entry.get("quarantined"):
+            details.append(f"Step '{step_id}' references quarantined tool '{tool_name}'")
+            continue
+        tool_manifest = _registered_manifest(tool_name, registry)
+        if tool_manifest is None:
+            details.append(f"Step '{step_id}' references tool '{tool_name}' with no valid manifest")
+            continue
+
+        step_input = step.get("input", {})
+        if not isinstance(step_input, dict):
+            details.append(f"Step '{step_id}' input must be an object")
+            continue
+        tool_input_schema = tool_manifest.get("input_schema", {})
+        tool_input_fields = (
+            tool_input_schema.get("properties", {})
+            if isinstance(tool_input_schema, dict) else {}
+        )
+        if not isinstance(tool_input_fields, dict):
+            tool_input_fields = {}
+        _validate_workflow_references(
+            step_input, input_fields, previous_steps, details, f"Step '{step_id}' input"
+        )
+        _validate_workflow_template(
+            step_input, tool_input_schema, details, f"Step '{step_id}' input"
+        )
+
+        dependencies.append(tool_name)
+        previous_steps[step_id] = tool_manifest.get("output_schema", {})
+
+    output_template = manifest.get("output")
+    if not isinstance(output_template, dict):
+        details.append("Workflow output must be an object template")
+        output_template = {}
+    _validate_workflow_references(
+        output_template, input_fields, previous_steps, details, "Workflow output"
+    )
+    _validate_workflow_template(
+        output_template, output_schema, details, "Workflow output"
+    )
+
+    for dependency in dependencies:
+        if _workflow_reaches_or_cycles(dependency, manifest.get("name"), registry):
+            details.append(
+                f"Workflow dependency '{dependency}' creates or reaches a workflow cycle"
+            )
+            break
+    return details
 
 
 def _static_check_ast(code: str, manifest: dict) -> dict:
@@ -933,6 +1190,44 @@ def _static_check(code: str, manifest: dict) -> dict:
     return {"ok": len(details) == 0, "details": details}
 
 
+def _copy_workspace_for_validation(destination: pathlib.Path) -> None:
+    """Copy regular workspace files into a disposable tree, excluding all symlinks."""
+    source = pathlib.Path(WORKSPACE_DIR).resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    if not source.is_dir():
+        return
+
+    for current, directories, filenames in os.walk(source, followlinks=False):
+        current_path = pathlib.Path(current)
+        relative = current_path.relative_to(source)
+        target_dir = destination / relative
+        target_dir.mkdir(parents=True, exist_ok=True)
+        directories[:] = [
+            name for name in directories
+            if not (current_path / name).is_symlink()
+        ]
+        for filename in filenames:
+            source_file = current_path / filename
+            if source_file.is_symlink() or not source_file.is_file():
+                continue
+            shutil.copy2(source_file, target_dir / filename)
+
+
+def _run_validation_example(script: pathlib.Path, payload: dict) -> dict:
+    """Run one candidate example against a disposable copy of the workspace."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="capability-validation-") as temp_dir:
+            workspace = pathlib.Path(temp_dir) / "workspace"
+            _copy_workspace_for_validation(workspace)
+            return run_tool(str(script), payload, timeout=5.0, cwd=str(workspace))
+    except OSError as exc:
+        return {
+            "ok": False,
+            "error": "validation_workspace_error",
+            "detail": str(exc),
+        }
+
+
 def _run_example_tests(code: str, manifest: dict) -> dict:
     """Stage 3: Run manifest examples in sandbox. Returns {"ok": bool, "details": [...]}. """
     details = []
@@ -949,13 +1244,10 @@ def _run_example_tests(code: str, manifest: dict) -> dict:
     try:
         script = tmp_dir / "main.py"
         script.write_text(code, encoding="utf-8")
-        workspace = WORKSPACE_DIR
-        workspace.mkdir(parents=True, exist_ok=True)
-
         for i, ex in enumerate(examples):
             inp = ex.get("input", {})
             expected = ex.get("output", {})
-            result = run_tool(str(script), inp, timeout=5.0, cwd=str(workspace))
+            result = _run_validation_example(script, inp)
             if not result["ok"]:
                 details.append(f"Example {i}: tool error — {result.get('error', 'unknown')}: {result.get('detail', '')}")
                 continue
@@ -965,8 +1257,8 @@ def _run_example_tests(code: str, manifest: dict) -> dict:
 
         # Determinism check: run example 0 twice
         if examples:
-            r1 = run_tool(str(script), examples[0].get("input", {}), timeout=5.0, cwd=str(workspace))
-            r2 = run_tool(str(script), examples[0].get("input", {}), timeout=5.0, cwd=str(workspace))
+            r1 = _run_validation_example(script, examples[0].get("input", {}))
+            r2 = _run_validation_example(script, examples[0].get("input", {}))
             if r1["ok"] and r2["ok"] and r1["output"] != r2["output"]:
                 details.append("Example 0 is non-deterministic: two runs gave different output")
 
@@ -1006,11 +1298,10 @@ def _run_regression_tests(tool_name: str, version: str, code: str, manifest: dic
         try:
             script = tmp_dir / "main.py"
             script.write_text(code, encoding="utf-8")
-            workspace = WORKSPACE_DIR
             for i, ex in enumerate(old_examples):
                 inp = ex.get("input", {})
                 expected = ex.get("output", {})
-                result = run_tool(str(script), inp, timeout=5.0, cwd=str(workspace))
+                result = _run_validation_example(script, inp)
                 if not result["ok"]:
                     details.append(f"Regression v{ver} example {i}: tool error")
                     continue
