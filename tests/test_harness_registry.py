@@ -477,7 +477,7 @@ class TestRollbackTool:
         }
         harness.save_registry(reg)
 
-        result = harness.execute("rollback_tool", {"name": "rbtool"})
+        result = harness._rollback_tool("rbtool")
         assert "result" in result
         # Check quarantine cleared
         loaded = harness.load_registry()

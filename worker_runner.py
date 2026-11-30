@@ -262,6 +262,10 @@ def compute_file_changes(baseline_dir: pathlib.Path | str, worker_dir: pathlib.P
                     tofile=f"worker/{relative}",
                 )
             )
+            if not diff:
+                source_path = f"baseline/{relative}" if old is not None else "/dev/null"
+                target_path = f"worker/{relative}" if new is not None else "/dev/null"
+                diff = f"--- {source_path}\n+++ {target_path}\n"
         changes.append({
             "path": relative,
             "status": status,

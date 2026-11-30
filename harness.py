@@ -10,10 +10,12 @@ import os
 import pathlib
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import datetime
 from sandbox import run_tool, run_raw
+from worker_gateway import worker_mode
 
 # ---------------------------------------------------------------------------
 # Tree-sitter for code parsing (replaces ast)
@@ -72,7 +74,16 @@ TOOLS_DIR = pathlib.Path(__file__).parent / "tools"
 REGISTRY_PATH = TOOLS_DIR / "registry.json"
 PENDING_DIR = TOOLS_DIR / "_pending_review"
 WORKSPACE_DIR = pathlib.Path(__file__).parent / "workspace"
+WORKER_PROJECT_DIR = pathlib.Path(__file__).parent
 _MODEL_BLOCKED_TOOLS = {"rollback_tool", "list_available_tools"}
+_WORKER_ONLY_TOOLS = {
+    "worker_list_files", "worker_read_file", "worker_write_file", "worker_run_tests",
+}
+MAX_WORKER_FILE_BYTES = 256 * 1024
+MAX_WORKER_PATH_LENGTH = 4096
+MAX_WORKER_TEST_PATHS = 32
+MAX_WORKER_TEST_TIMEOUT = 120
+MAX_WORKER_TEST_OUTPUT = 16 * 1024
 
 # ---------------------------------------------------------------------------
 # Semver helpers
@@ -398,6 +409,27 @@ def list_available_tools() -> list:
              "code": {"type": "string"}, "timeout": {"type": "number"}},
              "required": ["code"]}},
     ]
+    if worker_mode():
+        result.extend([
+            {"name": "worker_list_files", "type": "worker", "version": "built-in",
+             "description": "List files in the disposable project copy.",
+             "input_schema": {"type": "object", "properties": {
+                 "path": {"type": "string"}}}},
+            {"name": "worker_read_file", "type": "worker", "version": "built-in",
+             "description": "Read a UTF-8 text file from the disposable project copy.",
+             "input_schema": {"type": "object", "properties": {
+                 "path": {"type": "string"}}, "required": ["path"]}},
+            {"name": "worker_write_file", "type": "worker", "version": "built-in",
+             "description": "Create or update a UTF-8 text file in the disposable project copy.",
+             "input_schema": {"type": "object", "properties": {
+                 "path": {"type": "string"}, "content": {"type": "string"}},
+                 "required": ["path", "content"]}},
+            {"name": "worker_run_tests", "type": "worker", "version": "built-in",
+             "description": "Run pytest on paths inside the disposable project copy.",
+             "input_schema": {"type": "object", "properties": {
+                 "paths": {"type": "array", "items": {"type": "string"}},
+                 "timeout": {"type": "number"}}}},
+        ])
     # Installed capabilities from registry
     registry = load_registry()
     tools = _scan_versioned(registry)
@@ -443,6 +475,165 @@ def _ws_list(path: str = "") -> dict:
         return {"result": entries}
     except Exception as e:
         return {"error": type(e).__name__, "detail": _scrub(str(e))}
+
+
+def _worker_project_path(path: str, *, allow_root: bool = False) -> pathlib.Path:
+    """Resolve a relative path inside the disposable project, rejecting links and escapes."""
+    if (
+        not isinstance(path, str)
+        or not path
+        or len(path) > MAX_WORKER_PATH_LENGTH
+        or "\0" in path
+    ):
+        raise ValueError("path_escape")
+    relative = pathlib.Path(path)
+    windows_path = pathlib.PureWindowsPath(path)
+    if (
+        relative.is_absolute()
+        or windows_path.is_absolute()
+        or windows_path.drive
+        or ".." in relative.parts
+        or ".." in windows_path.parts
+    ):
+        raise ValueError("path_escape")
+
+    root = WORKER_PROJECT_DIR.resolve()
+    target = root / relative
+    current = root
+    for part in relative.parts:
+        if part in ("", "."):
+            continue
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("path_escape")
+    resolved = target.resolve()
+    if not resolved.is_relative_to(root) or (not allow_root and resolved == root):
+        raise ValueError("path_escape")
+    return resolved
+
+
+def _worker_list_files(path: str = ".") -> dict:
+    try:
+        target = _worker_project_path(path, allow_root=True)
+        if not target.is_dir():
+            return {"error": "not_a_directory"}
+        entries = sorted(
+            item.name for item in target.iterdir() if not item.is_symlink()
+        )
+        return {"result": entries[:500], "truncated": len(entries) > 500}
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except OSError as exc:
+        return {"error": "project_read_failed", "detail": _scrub(str(exc))}
+
+
+def _worker_read_file(path: str) -> dict:
+    try:
+        target = _worker_project_path(path)
+        if not target.is_file():
+            return {"error": "not_found"}
+        if target.stat().st_size > MAX_WORKER_FILE_BYTES:
+            return {"error": "file_too_large"}
+        try:
+            content = target.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            return {"error": "not_utf8_text"}
+        return {"content": content}
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except OSError as exc:
+        return {"error": "project_read_failed", "detail": _scrub(str(exc))}
+
+
+def _worker_write_file(path: str, content: str) -> dict:
+    if not isinstance(content, str):
+        return {"error": "invalid_content"}
+    if len(content.encode("utf-8")) > MAX_WORKER_FILE_BYTES:
+        return {"error": "file_too_large"}
+    try:
+        target = _worker_project_path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Re-check after directory creation so a symlinked parent is never followed.
+        target = _worker_project_path(path)
+        target.write_text(content, encoding="utf-8")
+        return {"ok": True, "bytes_written": len(content.encode("utf-8"))}
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except OSError as exc:
+        return {"error": "project_write_failed", "detail": _scrub(str(exc))}
+
+
+def _worker_run_tests(paths=None, timeout=120) -> dict:
+    if paths is None:
+        paths = ["."]
+    if (
+        not isinstance(paths, list)
+        or not paths
+        or len(paths) > MAX_WORKER_TEST_PATHS
+        or isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not 1 <= timeout <= MAX_WORKER_TEST_TIMEOUT
+    ):
+        return {"error": "invalid_test_request"}
+
+    root = WORKER_PROJECT_DIR.resolve()
+    safe_paths = []
+    try:
+        for path in paths:
+            target = _worker_project_path(path, allow_root=True)
+            if not target.exists():
+                return {"error": "not_found", "path": path}
+            safe_paths.append(str(target.relative_to(root)) or ".")
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+    environment = os.environ.copy()
+    for key in (
+        "WORKER_RUN_ID", "WORKER_RUN_TOKEN", "WORKER_GATEWAY_URL",
+        "API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+    ):
+        environment.pop(key, None)
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    command = [
+        sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--", *safe_paths
+    ]
+
+    def bounded_text(stream):
+        stream.seek(0, os.SEEK_END)
+        size = stream.tell()
+        stream.seek(max(0, size - MAX_WORKER_TEST_OUTPUT))
+        text = stream.read(MAX_WORKER_TEST_OUTPUT).decode("utf-8", errors="replace")
+        if size > MAX_WORKER_TEST_OUTPUT:
+            text = "[earlier output truncated]\n" + text
+        return _scrub(text)
+
+    with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+        try:
+            result = subprocess.run(
+                command,
+                cwd=root,
+                env=environment,
+                stdout=stdout_file,
+                stderr=stderr_file,
+                timeout=float(timeout),
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "timed_out": True,
+                "stdout": bounded_text(stdout_file),
+                "stderr": bounded_text(stderr_file),
+            }
+        except OSError as exc:
+            return {"ok": False, "error": "test_runner_failed", "detail": _scrub(str(exc))}
+
+        return {
+            "ok": result.returncode == 0,
+            "exit_code": result.returncode,
+            "stdout": bounded_text(stdout_file),
+            "stderr": bounded_text(stderr_file),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1667,10 +1858,20 @@ def execute(name: str, args: dict) -> dict:
     try:
         if name in _MODEL_BLOCKED_TOOLS:
             return {"error": "tool_not_allowed"}
+        if name in _WORKER_ONLY_TOOLS and not worker_mode():
+            return {"error": "tool_not_allowed"}
         if name == "ws_write":
             return _ws_write(args.get("path", ""), args.get("content", ""))
         elif name == "ws_list":
             return _ws_list(args.get("path", ""))
+        elif name == "worker_list_files":
+            return _worker_list_files(args.get("path", "."))
+        elif name == "worker_read_file":
+            return _worker_read_file(args.get("path", ""))
+        elif name == "worker_write_file":
+            return _worker_write_file(args.get("path", ""), args.get("content", ""))
+        elif name == "worker_run_tests":
+            return _worker_run_tests(args.get("paths"), args.get("timeout", 120))
         elif name == "search_capabilities":
             results = search_capabilities(args.get("query", ""), args.get("limit", 5))
             return {"result": results}

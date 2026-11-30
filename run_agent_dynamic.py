@@ -1,17 +1,6 @@
 import sys
-import shutil
-from pathlib import Path
 from agent_loop import run_agent
 
-def clean_tools(exclude: set[str] | None = None):
-    """Remove all tool folders except those in *exclude* (defaults to keep 'create_tool')."""
-    tools_dir = Path(__file__).resolve().parent / "tools"
-    if not tools_dir.is_dir():
-        return
-    exclude = exclude or {"create_tool"}
-    for item in tools_dir.iterdir():
-        if item.is_dir() and item.name not in exclude:
-            shutil.rmtree(item)
 
 def read_task() -> str:
     """Read a multi-line task from stdin. Blank line sends, 'exit' quits."""

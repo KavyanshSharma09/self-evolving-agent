@@ -95,8 +95,8 @@ not executable by the agent.
 
 ## Isolated Worker Architecture and Design
 
-The worker is an optional, in-progress path for tasks that need to evolve or test the
-agent harness and tools. The trusted master stays unchanged: it creates a fresh
+The worker is an optional path for tasks that need to evolve or test the agent
+harness and tools. The trusted master stays unchanged: it creates a fresh
 baseline and mutable worker copy, launches the worker in Docker, and keeps the returned
 changes as a patch for a person to review. The worker may change its own copied
 harness, tools, and workspace; it does not receive a mount of the live project.
@@ -115,7 +115,7 @@ flowchart LR
     HB --> P[Configured model provider]
     HB --> E[Persisted run record and events]
     R --> D[Host-computed diff and patch]
-    E -. planned read-only view .-> O[Local observer]
+    E --> O[Loopback read-only observer]
     D --> V[Manual review and application]
 ```
 
@@ -147,35 +147,76 @@ transcripts.
   sensitive-looking text, and persists ordered structured events. Run records,
   events, source copies, and `changes.patch` are stored under the ignored
   `.agent_worker_runs/` directory.
+- Inside worker mode only, `worker_list_files`, `worker_read_file`, and
+  `worker_write_file` inspect or change text files within the disposable project
+  copy; `worker_run_tests` runs bounded `pytest` checks there without forwarding the
+  relay token. These project tools are not advertised or dispatchable by the master.
 
-### Still planned
+### Run and review worker tasks
 
-- `main.py` does not yet classify harness-evolution tasks or route them to the
-  worker; its existing CLI continues to run the master agent path. The worker runner
-  is currently a Python API, not an integrated user workflow.
-- There is no observer web server or page yet. The design is a loopback-only,
-  read-only page available after a run, with an ordered timeline and a file explorer
-  for baseline/current contents and full diffs. Live streaming is not required.
-- The observer will expose the host-computed patch for review only. It will not
-  apply patches or approve/promote capabilities automatically; a person must review
-  and apply any accepted changes.
+- Harness, worker-runtime, and project-source edit tasks are routed to a disposable
+  worker when the request names a code target and an edit, test, or review action. Use
+  `--worker` to explicitly run any task in an isolated copy. Ordinary workspace
+  tasks continue through the existing master-agent path.
+- If a worker attempt fails, the trusted master retries the task with a restricted
+  tool allowlist: workspace listing/writing and capability search only, plus
+  `run_code` when Docker is both enabled and reachable. It does not expose capability
+  submission or installed capability execution in this fallback. The master tools
+  cannot edit the live harness; when Docker is unavailable, no Python code is run.
+- Build the pinned local images from the project root, and rebuild the worker image
+  whenever `Dockerfile.worker` or `requirements-worker.txt` changes:
+
+  ```powershell
+  docker build -f Dockerfile.worker -t self-evolving-agent-worker:0.1.0 .
+  docker build -f Dockerfile.gateway -t self-evolving-agent-gateway:0.1.0 .
+  ```
+
+- Configure the host model provider as described in the configuration section, then
+  start a worker task or the observer:
+
+  ```powershell
+  python main.py --worker "Update the agent harness to ..."
+  python main.py --observer
+  ```
+
+- In interactive mode, enter `worker <task>` to force an isolated run or `observer`
+  to open the review page. A completed or failed run is retained under
+  `.agent_worker_runs/<run-id>/`; the CLI prints its status and patch path.
+- The observer binds only to `127.0.0.1:8766`. It shows finished runs, persisted
+  events, changed-file status, baseline/current text, full text diffs, and the
+  host-generated patch. Open the local URL printed by the server and refresh the
+  run list after a task finishes; there is no live streaming. UTF-8 file views are
+  bounded to 2 MiB per file and 12 MiB per diff; binary files are identified but
+  not rendered as text, and patch downloads are capped at 20 MiB.
+- The patch is for manual review and application. Neither the CLI nor observer
+  applies it or promotes capabilities automatically. If Docker, the private relay,
+  or network isolation checks fail, the worker does not fall back to local execution.
+  The separate master fallback remains workspace-scoped and does not execute worker
+  code or grant it access to the master repository.
 
 ### Intended workflow
 
 1. The master keeps ordinary workspace tasks on its existing agent path and routes
-   harness/tool-evolution tasks to a fresh worker copy once that integration is built.
+   detected harness/tool-evolution tasks to a fresh worker copy; `--worker` forces
+   that route when automatic detection is not appropriate.
+   If the worker cannot run, the master may retry with its restricted workspace-only
+   tools; harness changes still require a successful isolated worker and manual patch
+   review.
 2. The worker inspects and changes its copy, uses the brokered model interface, and
-   reports safe progress and lifecycle events.
+   reports safe progress and lifecycle events. For code changes it inspects relevant
+   source and tests, edits through the worker-only project tools, runs focused tests,
+   fixes failures, and reruns the checks before reporting completion.
 3. After the worker exits, the host records the result and calculates the authoritative
    baseline-to-worker diff and patch.
-4. The observer presents the timeline and changed-file views. The user reviews the
-   patch and decides whether to apply it outside the worker; no automatic promotion
-   occurs.
+4. Run `python main.py --observer` to view the persisted timeline and changed-file
+   views. The user reviews the patch and decides whether to apply it outside the
+   worker; no automatic promotion occurs.
 
-Until task routing and the observer are implemented, this is a partial worker runtime,
-not an end-to-end harness-evolution feature. Docker networking and host reachability
-can vary by platform; worker startup must remain fail-closed if the required boundary
-cannot be verified.
+Automatic task routing is intentionally conservative and keyword-based; use
+`--worker` for an explicit handoff. Docker networking and host reachability vary by
+platform, so worker startup remains fail-closed if the required boundary cannot be
+verified. The observer displays local run data and is not intended for public or
+LAN access.
 
 ## Quick Start
 
@@ -215,6 +256,10 @@ GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta
 MODEL=gemini-flash-lite-latest
 USE_DOCKER=true
 ```
+Gemini requests are spaced by at least four seconds within each running process. On
+HTTP 429, the client honors the provider's retry delay and retries once, waiting no
+more than 120 seconds automatically. Separate agent processes still share the
+provider's quota, so avoid running multiple model clients concurrently.
 Keep `.env` out of version control and never place provider keys in worker copies or
 task/workspace content.
 
@@ -226,11 +271,17 @@ python main.py
 # Run with a specific task
 python main.py "Your task description here"
 
+# Force an isolated harness worker
+python main.py --worker "Update the agent harness ..."
+
+# Review completed worker runs
+python main.py --observer
+
 # Run the evaluation script
 python eval.py
 
 # Run the full test suite
-pytest -q
+python -m pytest -q
 ```
 
 ## Project Structure
@@ -248,15 +299,27 @@ self-evolving-agent/
 ├── Dockerfile.worker       # Pinned, restricted worker image
 ├── Dockerfile.gateway      # Credential-free relay image
 ├── requirements-worker.txt # Pinned worker runtime dependencies
-├── observer_server.py      # Planned loopback read-only observer (not implemented)
-├── observer/               # Planned browser UI (not implemented)
+├── observer_server.py      # Loopback read-only run APIs and server
+├── observer/               # Timeline, changed-file explorer, and diff UI
 ├── .agent_worker_runs/     # Ignored per-run copies, records, events, and patches
 ├── eval.py                 # Evaluation script with ~10 tasks
 ├── logs/                   # Validation logs (JSON lines, auto-generated)
 │   └── validation.json     # Every submit_tool run with stages and outcomes
-├── test_worker_runner.py   # Worker-copy and lifecycle coverage
-├── test_worker_gateway.py  # Relay, broker, event, and authorization coverage
-├── test_sandbox_isolation.py # Docker sandbox isolation coverage
+├── tests/                  # All tests, grouped by the module/feature under test
+│   ├── test_agent_scenarios.py
+│   ├── test_harness_registry.py
+│   ├── test_harness_validation.py
+│   ├── test_observer.py
+│   ├── test_regressions.py
+│   ├── test_response.py
+│   ├── test_sandbox.py
+│   ├── test_security.py
+│   ├── test_worker_fallback.py
+│   ├── test_worker_gateway.py
+│   ├── test_worker_observer_e2e.py
+│   ├── test_worker_project_tools.py
+│   └── test_worker_runner.py
+├── pytest.ini              # Test discovery and root import configuration
 ├── capability_registry.py  # (Deprecated) absorbed into harness.py
 ├── tools/
 │   ├── registry.json       # Atomic registry of all tools
@@ -268,10 +331,9 @@ self-evolving-agent/
 └── .gitignore
 ```
 
-The worker runner is not selected by `main.py` yet. Before calling
-`worker_runner.run_worker_task()` from Python, build the image tags expected by
-`sandbox.py` and ensure the host has a working provider configuration. There is no
-standalone worker command or observer page at this stage.
+The worker path requires the two local image tags shown above and a reachable Docker
+daemon. The observer can run without Docker and reads only persisted finished-run
+data. Run patches remain review artifacts; there is no automatic patch application.
 
 ## Tool Format
 
@@ -332,14 +394,16 @@ All routed through `execute(name, args)`:
 
 ## Testing
 
-The test suite uses scripted tests and does not require a live API key:
+The tests mock model requests and do not require a live API key. Docker-backed
+isolation and relay tests require a reachable Docker daemon; worker integration also
+requires the two image tags built above.
 
 ```bash
 # Run all tests, including sandbox and regression coverage
-pytest -q
+python -m pytest -q
 
-# Run focused worker and isolation tests
-pytest test_worker_runner.py test_worker_gateway.py test_sandbox_isolation.py -q
+# Run focused worker, observer, and isolation tests
+python -m pytest tests/test_worker_runner.py tests/test_worker_gateway.py tests/test_observer.py tests/test_worker_observer_e2e.py tests/test_sandbox.py -q
 ```
 
 ### Test Coverage
@@ -353,6 +417,8 @@ pytest test_worker_runner.py test_worker_gateway.py test_sandbox_isolation.py -q
 - Bad input doesn't hurt health
 - Permission escalation handling
 - Workspace path escape protection
+- Finished-run observer timelines, file diffs, path validation, and safe rendering
+- Worker-to-observer patch review without changes to the live harness or registry
 - Timeout handling for infinite loops
 - `execute()` never raises on any input
 - Registry stays valid JSON after failures

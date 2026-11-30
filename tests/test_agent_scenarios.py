@@ -5,7 +5,7 @@ Integration tests for the 4 scenarios described in the issue:
 3. Fallback — crash v1.1.0, verify fallback to v1.0.0
 4. Compose — create a workflow combining word_frequency + word_count
 
-Run with: pytest test_scenarios.py -v
+Run with: python -m pytest tests/test_agent_scenarios.py -v
 """
 
 import json

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Worker run observer</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="page-shell">
+    <header class="page-header">
+      <div class="heading-copy">
+        <h1>Worker run observer</h1>
+        <p class="page-intro">Review finished worker activity and the files it changed. This page is read-only.</p>
+      </div>
+      <button class="button button-secondary" id="refreshRuns" type="button">Refresh runs</button>
+    </header>
+
+    <main class="workbench">
+      <aside class="run-rail" aria-labelledby="runsHeading">
+        <div class="section-heading">
+          <h2 id="runsHeading">Runs</h2>
+          <span class="count-label" id="runCount">0</span>
+        </div>
+        <p class="supporting-copy">Only completed and failed runs appear here.</p>
+        <ul class="run-list" id="runList" aria-label="Finished worker runs">
+          <li class="list-message">Loading saved runs…</li>
+        </ul>
+      </aside>
+
+      <section class="review-area" aria-label="Selected worker run">
+        <div class="empty-state" id="emptyState">
+          <h2>No run selected</h2>
+          <p>Choose a finished run to inspect its timeline, file changes, and review patch.</p>
+          <p class="supporting-copy">Worker files are displayed as text; nothing here applies changes to the master.</p>
+        </div>
+
+        <div id="runDetail" hidden>
+          <section class="run-summary" aria-labelledby="runHeading">
+            <div class="summary-heading">
+              <div>
+                <p class="run-id" id="runId"></p>
+                <h2 id="runHeading">Run details</h2>
+              </div>
+              <a class="button button-primary" id="patchDownload" hidden>Download patch</a>
+            </div>
+            <div class="run-facts" id="runFacts"></div>
+            <p class="run-error" id="runError" hidden></p>
+          </section>
+
+          <div class="review-grid">
+            <section class="timeline-panel" aria-labelledby="timelineHeading">
+              <div class="section-heading">
+                <h3 id="timelineHeading">Timeline</h3>
+              </div>
+              <ol class="timeline-list" id="timeline">
+                <li class="list-message">Select a run to load its saved events.</li>
+              </ol>
+            </section>
+
+            <section class="files-panel" aria-labelledby="filesHeading">
+              <div class="section-heading">
+                <h3 id="filesHeading">Changed files</h3>
+                <span class="count-label" id="fileCount">0</span>
+              </div>
+              <div class="file-browser">
+                <nav class="file-list" id="fileList" aria-label="Changed files">
+                  <p class="list-message">Select a run to load changed files.</p>
+                </nav>
+                <section class="file-inspector" aria-label="File contents and diff">
+                  <div class="file-heading">
+                    <h4 id="fileTitle">Select a changed file</h4>
+                    <span class="file-status" id="fileStatus"></span>
+                  </div>
+                  <div class="view-tabs" id="fileTabs" role="group" aria-label="File view" hidden>
+                    <button class="view-tab" type="button" data-view="diff" aria-pressed="true">Diff</button>
+                    <button class="view-tab" type="button" data-view="baseline" aria-pressed="false">Baseline</button>
+                    <button class="view-tab" type="button" data-view="current" aria-pressed="false">Current</button>
+                  </div>
+                  <div class="file-content" id="fileContent" aria-live="polite">
+                    <p class="list-message">Choose a changed file to compare its saved contents.</p>
+                  </div>
+                </section>
+              </div>
+            </section>
+          </div>
+        </div>
+        <p class="status-message" id="statusMessage" role="status" aria-live="polite"></p>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

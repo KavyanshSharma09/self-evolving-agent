@@ -57,6 +57,22 @@ def test_run_copy_excludes_secrets_state_and_symlinks_and_tracks_diff(tmp_path):
     assert (source / "tools" / "registry.json").read_text(encoding="utf-8") == "{}\n"
 
 
+def test_empty_added_and_deleted_files_have_patch_headers(tmp_path):
+    baseline = tmp_path / "baseline"
+    worker = tmp_path / "worker"
+    baseline.mkdir()
+    worker.mkdir()
+    (baseline / "removed-empty.txt").write_bytes(b"")
+    (worker / "added-empty.txt").write_bytes(b"")
+
+    changes = worker_runner.compute_file_changes(baseline, worker)
+    patch_path = worker_runner._write_patch(tmp_path, changes)
+    patch = patch_path.read_text(encoding="utf-8")
+
+    assert "--- /dev/null\n+++ worker/added-empty.txt\n" in patch
+    assert "--- baseline/removed-empty.txt\n+++ /dev/null\n" in patch
+
+
 def test_run_ids_are_unique_and_reject_traversal(tmp_path):
     source = tmp_path / "source"
     source.mkdir()

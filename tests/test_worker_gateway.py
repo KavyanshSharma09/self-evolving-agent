@@ -185,7 +185,7 @@ def test_response_client_uses_only_private_gateway(monkeypatch):
     assert request.full_url == "http://worker-gateway:8765/v1/model"
     assert request.get_header("Authorization") == f"Bearer {RUN_TOKEN}"
     assert json.loads(request.data)["run_id"] == RUN_ID
-    assert captured["timeout"] == 140
+    assert captured["timeout"] == 380
 
 
 def test_response_client_fails_closed_when_gateway_is_missing(monkeypatch):

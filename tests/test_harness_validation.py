@@ -62,6 +62,30 @@ class TestValidationPipeline:
         assert result["status"] == "rejected"
         assert any(s["name"] == "manifest_lint" and not s["ok"] for s in result["stages"])
 
+    def test_non_workflow_without_code_is_not_installed(self, harness_dir, monkeypatch):
+        import harness
+
+        monkeypatch.setattr(harness, "_log_validation", lambda _: None)
+        manifest = {
+            "name": "empty_tool",
+            "version": "1.0.0",
+            "description": "A capability with no executable code",
+            "input_schema": {"type": "object", "properties": {}},
+            "output_schema": {"type": "object", "properties": {}},
+            "examples": [{"input": {}, "output": {}}],
+            "permissions": {},
+            "tags": ["test"],
+        }
+
+        result = harness.submit_tool(manifest, "")
+
+        assert result["ok"] is False
+        assert result["status"] == "rejected"
+        static_check = next(stage for stage in result["stages"] if stage["name"] == "static_check")
+        assert static_check["ok"] is False
+        assert "Tool code is required" in static_check["details"][0]
+        assert "empty_tool" not in harness.load_registry()
+
     def test_static_check_rejects_network(self, harness_dir):
         import harness
         manifest = {
@@ -317,6 +341,16 @@ class TestWorkflow:
             "version": "1.0.0",
             "description": "Adds then multiplies",
             "kind": "workflow",
+            "input_schema": {
+                "type": "object",
+                "properties": {"x": {"type": "number"}},
+                "required": ["x"],
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {"result": {"type": "number"}},
+                "required": ["result"],
+            },
             "steps": [
                 {"id": "s1", "tool": "add", "input": {"a": "$input.x", "b": 1}},
                 {"id": "s2", "tool": "multiply", "input": {"a": "$steps.s1.result", "b": 2}},
@@ -340,6 +374,8 @@ class TestWorkflow:
             "version": "1.0.0",
             "description": "Self-referencing workflow",
             "kind": "workflow",
+            "input_schema": {"type": "object", "properties": {}},
+            "output_schema": {"type": "object", "properties": {}},
             "steps": [
                 {"id": "s1", "tool": "selfref", "input": {}},
             ],
@@ -359,6 +395,16 @@ class TestWorkflow:
             "version": "1.0.0",
             "description": "Simple workflow test",
             "kind": "workflow",
+            "input_schema": {
+                "type": "object",
+                "properties": {"x": {"type": "number"}, "y": {"type": "number"}},
+                "required": ["x", "y"],
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {"result": {"type": "number"}},
+                "required": ["result"],
+            },
             "steps": [
                 {"id": "s1", "tool": "add", "input": {"a": "$input.x", "b": "$input.y"}},
             ],
