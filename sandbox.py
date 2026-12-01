@@ -746,12 +746,6 @@ def _worker_container_command(
     gateway_url: str,
     run_token: str,
 ):
-    bootstrap = (
-        "import runpy,sys; "
-        "sys.path.insert(0,'/workspace'); "
-        "sys.argv=['/workspace/main.py']+sys.argv[1:]; "
-        "runpy.run_path('/workspace/main.py',run_name='__main__')"
-    )
     return [
         docker_bin, "run", "--rm", "--init",
         "--network", network_name,
@@ -759,11 +753,12 @@ def _worker_container_command(
         "--user", "65534:65534", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges:true", "--read-only",
         "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=128m",
-        "-v", f"{work_dir}:/workspace:rw", "-w", "/workspace",
+        "-v", f"{work_dir}:/workspace/project:rw", "-w", "/workspace/project",
         "-e", f"WORKER_RUN_ID={run_id}",
         "-e", f"WORKER_GATEWAY_URL={gateway_url}",
         "-e", f"WORKER_RUN_TOKEN={run_token}",
-        WORKER_IMAGE, "-c", bootstrap, task,
+        "-e", "WORKER_PROJECT_DIR=/workspace/project",
+        WORKER_IMAGE, "/opt/isolated_worker/runtime.py", task,
     ]
 
 
@@ -776,7 +771,7 @@ def run_worker_container(
     timeout: float = 1800,
     network_name: str | None = None,
 ) -> dict:
-    """Run a full agent from its disposable copy; never use the subprocess fallback."""
+    """Run the image-baked minimal harness; never use the subprocess fallback."""
     try:
         expected_network = _worker_network_name(run_id)
     except ValueError as exc:

@@ -5,6 +5,8 @@ Usage:
     python main.py                  # Interactive REPL
     python main.py "Your task..."   # Single-task mode
     python main.py --worker "..."   # Force an isolated worker run
+    python main.py --worker --files=a.py,b.py "..."  # Stage selected source files
+    python main.py --worker-files=a.py "..."  # Select files and force worker routing
     python main.py --observer       # Start the local run observer
 """
 
@@ -167,15 +169,19 @@ def _run_master_fallback(task: str) -> None:
     print("\nMASTER FALLBACK FINAL:", result)
 
 
-def _run_worker_task(task: str) -> None:
+def _run_worker_task(task: str, source_paths: list[str] | None = None) -> None:
     if worker_mode():
         print("Executing the task in the current isolated worker copy.")
         result = run_agent(task)
         print("\nFINAL:", result)
         return
     print("Running this harness-evolution task in an isolated worker copy.")
+    if source_paths:
+        print("Selected source files: " + ", ".join(_safe_review_text(path) for path in source_paths))
+    else:
+        print("No master source files selected; the worker receives only its minimal harness and task workspace.")
     try:
-        result = worker_runner.run_worker_task(task)
+        result = worker_runner.run_worker_task(task, source_paths=source_paths)
     except Exception as exc:
         print(
             f"Worker could not start ({type(exc).__name__}); "
@@ -218,17 +224,30 @@ def _run_worker_task(task: str) -> None:
         _run_master_fallback(task)
 
 
-def _run_task(task: str, force_worker: bool = False) -> None:
+def _run_task(
+    task: str,
+    force_worker: bool = False,
+    source_paths: list[str] | None = None,
+) -> None:
     print(f"Running agent on: {task}\n")
     if worker_mode():
         result = run_agent(task)
         print("\nFINAL:", result)
         return
     if force_worker or _should_route_to_worker(task):
-        _run_worker_task(task)
+        _run_worker_task(task, source_paths=source_paths)
         return
     result = run_agent(task)
     print("\nFINAL:", result)
+
+
+def _parse_worker_request(args: list[str]) -> tuple[str, list[str]]:
+    args = list(args)
+    source_paths = []
+    if args and args[0].startswith("--files="):
+        raw_paths = args.pop(0).partition("=")[2]
+        source_paths = [path.strip() for path in raw_paths.split(",") if path.strip()]
+    return " ".join(args).strip(), source_paths
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -245,11 +264,20 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args and args[0] in ("--worker", "worker"):
-        task = " ".join(args[1:]).strip()
+        task, source_paths = _parse_worker_request(args[1:])
         if not task:
-            print("Provide a task after --worker.")
+            print("Provide a task after --worker and optional --files=path1,path2.")
             return
-        _run_worker_task(task)
+        _run_worker_task(task, source_paths=source_paths)
+        return
+
+    if args and args[0].startswith("--worker-files="):
+        worker_args = ["--files=" + args[0].partition("=")[2], *args[1:]]
+        task, source_paths = _parse_worker_request(worker_args)
+        if not task:
+            print("Provide a task after --worker-files=path1,path2.")
+            return
+        _run_task(task, force_worker=True, source_paths=source_paths)
         return
 
     # Single-task CLI mode
@@ -296,11 +324,12 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"Observer could not start ({type(exc).__name__}).")
             continue
         elif cmd.startswith("worker "):
-            worker_task = task[len("worker "):].strip()
+            worker_args = task[len("worker "):].strip().split(maxsplit=1)
+            worker_task, source_paths = _parse_worker_request(worker_args)
             if worker_task:
-                _run_worker_task(worker_task)
+                _run_worker_task(worker_task, source_paths=source_paths)
             else:
-                print("Provide a task after worker.")
+                print("Provide a task after worker and optional --files=path1,path2.")
             continue
 
         _run_task(task)

@@ -1,6 +1,6 @@
 # Self-Evolving Capability-Based AI Agent
 
-An AI agent that starts with minimal tools and **grows its own library** of reusable "capability tools." For each task, the agent searches its capability registry and chooses one of four operations: **REUSE**, **COMPOSE**, **ADAPT**, or **CREATE**. The trusted master remains in control of the live registry; an experimental isolated worker can run against its own disposable project copy and return a patch for review.
+An AI agent that starts with minimal tools and **grows its own library** of reusable "capability tools." For each task, the agent searches its capability registry and chooses one of four operations: **REUSE**, **COMPOSE**, **ADAPT**, or **CREATE**. The trusted master remains in control of the live registry; an experimental isolated worker runs a small independent harness against selected disposable inputs and returns a patch for review.
 
 ## Core Agent Architecture
 
@@ -95,20 +95,21 @@ not executable by the agent.
 
 ## Isolated Worker Architecture and Design
 
-The worker is an optional path for tasks that need to evolve or test the agent
-harness and tools. The trusted master stays unchanged: it creates a fresh
-baseline and mutable worker copy, launches the worker in Docker, and keeps the returned
-changes as a patch for a person to review. The worker may change its own copied
-harness, tools, and workspace; it does not receive a mount of the live project.
+The worker is an optional path for tasks that need to evolve or test selected agent
+source files. The trusted master stays unchanged: it stages a minimal worker runtime,
+the task workspace, and only source files explicitly selected for the run, then keeps
+the returned changes as a patch for a person to review. The worker does not receive a
+mount or a full copy of the live repository.
 
 ```mermaid
 flowchart LR
     U[User] --> M[Trusted master CLI and agent loop]
     M --> H[Master harness and live capabilities]
     M --> R[Worker runner]
-    R --> B[Baseline copy]
-    R --> C[Mutable worker copy]
-    C --> W[Worker container]
+    R --> B[Selected-input baseline]
+    R --> C[Selected-input working copy]
+    W[Image-baked minimal harness] --> C
+    C --> W
     W -->|scoped model and event requests| G[Private relay]
     G --> X[Per-run exchange directory]
     X <--> HB[Host broker using response.py]
@@ -130,44 +131,50 @@ transcripts.
 ### Implemented now
 
 - `worker_runner.run_worker_task()` creates separate `baseline` and `worker` trees
-  under `.agent_worker_runs/<run-id>/`, runs the worker in Docker, and computes
-  added/modified/deleted files and a patch on the host.
-- The copy step excludes known secret files such as `.env` files and private-key
-  extensions, plus `.git`, `.junie`, virtual environments, caches, logs, and other
-  transient directories. Copy size and run-retention limits are enforced. This is
-  not a general secret scanner: do not keep secrets in files that could be copied.
-- `Dockerfile.worker` and `Dockerfile.gateway` provide pinned Python images. The
-  worker and relay use non-root identities, read-only container roots, dropped
-  capabilities, `no-new-privileges`, resource/PID limits, and no Docker socket.
-- `sandbox.py` creates and verifies a run-specific internal bridge network, checks
-  relay reachability and blocked public egress, and fails closed if Docker or those
-  checks are unavailable. The worker copy is its only writable project mount.
+  under `.agent_worker_runs/<run-id>/` from the minimal runtime template, the task
+  workspace, and explicitly selected source files. It does not recursively copy the
+  repository; the host computes added/modified/deleted files and the final patch.
+- Source paths must be relative regular files inside the project. Traversal, symlinks,
+  secret files, transient directories, and `tools/registry.json` are rejected or
+  excluded. Copy size and run-retention limits are enforced. This is not a general
+  secret scanner: never select or stage files containing credentials.
+- `isolated_worker/` contains the small standalone harness, its pinned dependencies,
+  and Dockerfile. The image-baked runtime is read-only. `Dockerfile.gateway` provides
+  the private relay image. Both use non-root identities, read-only container roots,
+  dropped capabilities, `no-new-privileges`, resource/PID limits, and no Docker socket.
+- `sandbox.py` starts `/opt/isolated_worker/runtime.py` from the image, mounts only the
+  per-run input tree writable at `/workspace/project`, creates and verifies a
+  run-specific internal bridge network, checks relay reachability and blocked public
+  egress, and fails closed if Docker or those checks are unavailable.
 - `worker_gateway.py` provides authenticated, run-scoped model and event endpoints.
   The host broker validates and bounds requests, calls `response.py`, redacts
   sensitive-looking text, and persists ordered structured events. Run records,
   events, source copies, and `changes.patch` are stored under the ignored
   `.agent_worker_runs/` directory.
-- Inside worker mode only, `worker_list_files`, `worker_read_file`, and
-  `worker_write_file` inspect or change text files within the disposable project
-  copy; `worker_run_tests` runs bounded `pytest` checks there without forwarding the
-  relay token. These project tools are not advertised or dispatchable by the master.
+- The minimal worker runtime provides only gateway-backed model calls, concise
+  progress/events, bounded `worker_list_files`, `worker_read_file`, and
+  `worker_write_file` operations, plus time- and output-limited `worker_run_tests`.
+  It does not import the master `harness.py`, `agent_loop.py`, capability registry,
+  approval pipeline, or sandbox orchestration. Test subprocesses do not receive the
+  scoped relay token or provider credentials.
 
 ### Run and review worker tasks
 
 - Harness, worker-runtime, and project-source edit tasks are routed to a disposable
   worker when the request names a code target and an edit, test, or review action. Use
-  `--worker` to explicitly run any task in an isolated copy. Ordinary workspace
-  tasks continue through the existing master-agent path.
+  `--worker` to explicitly run any task in the minimal harness. By default, the worker
+  receives the task workspace only; select project files explicitly with `--files=`.
+  Ordinary workspace tasks continue through the existing master-agent path.
 - If a worker attempt fails, the trusted master retries the task with a restricted
   tool allowlist: workspace listing/writing and capability search only, plus
   `run_code` when Docker is both enabled and reachable. It does not expose capability
   submission or installed capability execution in this fallback. The master tools
   cannot edit the live harness; when Docker is unavailable, no Python code is run.
 - Build the pinned local images from the project root, and rebuild the worker image
-  whenever `Dockerfile.worker` or `requirements-worker.txt` changes:
+  whenever files under `isolated_worker/` change:
 
   ```powershell
-  docker build -f Dockerfile.worker -t self-evolving-agent-worker:0.1.0 .
+  docker build -f isolated_worker/Dockerfile -t self-evolving-agent-worker:0.1.0 .
   docker build -f Dockerfile.gateway -t self-evolving-agent-gateway:0.1.0 .
   ```
 
@@ -175,12 +182,19 @@ transcripts.
   start a worker task or the observer:
 
   ```powershell
-  python main.py --worker "Update the agent harness to ..."
+  python main.py --worker --files=agent_loop.py,protocol.py,tests/test_review_fixes.py "Update the agent harness to ..."
+  python main.py --worker-files=isolated_worker/runtime.py "Review the worker runtime design"
   python main.py --observer
   ```
 
-- In interactive mode, enter `worker <task>` to force an isolated run or `observer`
-  to open the review page. A completed or failed run is retained under
+  The comma-separated paths are relative to the project root and are copied only into
+  that run's disposable input tree. Do not select `.env`, credentials, generated run
+  data, or files outside the project. The live repository is never mounted, and the
+  worker returns a patch for manual review.
+
+- In interactive mode, enter `worker <task>` to force an isolated run or
+  `worker --files=a.py,b.py <task>` to include selected project files; enter
+  `observer` to open the review page. A completed or failed run is retained under
   `.agent_worker_runs/<run-id>/`; the CLI prints its status and patch path.
 - The observer binds only to `127.0.0.1:8766`. It shows finished runs, persisted
   events, changed-file status, baseline/current text, full text diffs, and the
@@ -197,15 +211,16 @@ transcripts.
 ### Intended workflow
 
 1. The master keeps ordinary workspace tasks on its existing agent path and routes
-   detected harness/tool-evolution tasks to a fresh worker copy; `--worker` forces
-   that route when automatic detection is not appropriate.
+   detected harness/tool-evolution tasks to the minimal worker; `--worker` forces
+   that route when automatic detection is not appropriate. By default, no master
+   source files are staged; use `--files=path1,path2` to explicitly include files.
    If the worker cannot run, the master may retry with its restricted workspace-only
    tools; harness changes still require a successful isolated worker and manual patch
    review.
-2. The worker inspects and changes its copy, uses the brokered model interface, and
-   reports safe progress and lifecycle events. For code changes it inspects relevant
-   source and tests, edits through the worker-only project tools, runs focused tests,
-   fixes failures, and reruns the checks before reporting completion.
+2. The minimal worker runtime uses the brokered model interface and reports safe
+   progress and lifecycle events. For code changes it inspects only staged source and
+   workspace files, edits through its bounded file tools, runs focused tests, fixes
+   failures, and reruns checks before reporting completion.
 3. After the worker exits, the host records the result and calculates the authoritative
    baseline-to-worker diff and patch.
 4. Run `python main.py --observer` to view the persisted timeline and changed-file
@@ -272,7 +287,10 @@ python main.py
 python main.py "Your task description here"
 
 # Force an isolated harness worker
-python main.py --worker "Update the agent harness ..."
+python main.py --worker --files=harness.py,tests/test_harness_validation.py "Update the agent harness ..."
+
+# Include only explicitly selected source files in the disposable worker
+python main.py --worker --files=agent_loop.py,protocol.py,tests/test_review_fixes.py "Update the worker instructions ..."
 
 # Review completed worker runs
 python main.py --observer
@@ -294,11 +312,15 @@ self-evolving-agent/
 ├── protocol.py             # JSON protocol parser and system prompt builder
 ├── response.py             # Host-side model client (Gemini and OpenAI-compatible)
 ├── main.py                 # Master CLI entry point
-├── worker_runner.py        # Disposable worker copies and host-computed patches
+├── worker_runner.py        # Minimal input staging and host-computed patches
 ├── worker_gateway.py       # Private relay endpoints and host-side broker
-├── Dockerfile.worker       # Pinned, restricted worker image
+├── isolated_worker/        # Minimal isolated worker package and image build inputs
+│   ├── __init__.py
+│   ├── runtime.py          # Gateway-backed agent, bounded tools, and test runner
+│   ├── Dockerfile          # Pinned, restricted worker image
+│   ├── requirements.txt    # Minimal worker image dependency list
+│   └── README.md           # Package boundary and build details
 ├── Dockerfile.gateway      # Credential-free relay image
-├── requirements-worker.txt # Pinned worker runtime dependencies
 ├── observer_server.py      # Loopback read-only run APIs and server
 ├── observer/               # Timeline, changed-file explorer, and diff UI
 ├── .agent_worker_runs/     # Ignored per-run copies, records, events, and patches
@@ -318,6 +340,7 @@ self-evolving-agent/
 │   ├── test_worker_gateway.py
 │   ├── test_worker_observer_e2e.py
 │   ├── test_worker_project_tools.py
+│   ├── test_worker_runtime.py
 │   └── test_worker_runner.py
 ├── pytest.ini              # Test discovery and root import configuration
 ├── capability_registry.py  # (Deprecated) absorbed into harness.py
@@ -403,7 +426,7 @@ requires the two image tags built above.
 python -m pytest -q
 
 # Run focused worker, observer, and isolation tests
-python -m pytest tests/test_worker_runner.py tests/test_worker_gateway.py tests/test_observer.py tests/test_worker_observer_e2e.py tests/test_sandbox.py -q
+python -m pytest tests/test_worker_runtime.py tests/test_worker_runner.py tests/test_worker_gateway.py tests/test_worker_project_tools.py tests/test_observer.py tests/test_worker_observer_e2e.py tests/test_sandbox.py -q
 ```
 
 ### Test Coverage

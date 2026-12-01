@@ -1,4 +1,4 @@
-"""Create and supervise disposable copies of the agent for isolated worker runs."""
+"""Stage and supervise minimal disposable inputs for isolated worker runs."""
 
 import difflib
 import json
@@ -22,6 +22,7 @@ from worker_gateway import HostBroker, RELAY_PORT
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent
 RUNS_DIR = PROJECT_ROOT / ".agent_worker_runs"
+WORKER_RUNTIME_PATH = "isolated_worker/runtime.py"
 MAX_COPY_FILES = 10000
 MAX_COPY_BYTES = 256 * 1024 * 1024
 MAX_PATCH_BYTES = 20 * 1024 * 1024
@@ -30,7 +31,7 @@ MAX_RUN_STORAGE_BYTES = 2 * 1024 * 1024 * 1024
 MAX_TASK_CHARACTERS = 20000
 _RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _EXCLUDED_DIRS = {
-    ".agent_worker_runs", ".agent_workspace_backups", ".git", ".junie",
+    ".agent_worker_runs", ".agent_workspace_backups", ".git", ".idea", ".junie",
     ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".venv",
     "__pycache__", "build", "dist", "env", "logs", "node_modules", "venv",
 }
@@ -62,42 +63,99 @@ def _excluded_file(path: pathlib.Path) -> bool:
     return path.suffix.casefold() in _EXCLUDED_SUFFIXES
 
 
-def _copy_tree(source: pathlib.Path, destination: pathlib.Path) -> None:
-    """Copy a bounded tree without following links or copying obvious secrets/state."""
-    source = source.resolve(strict=True)
-    if not source.is_dir():
-        raise WorkerRunError("Worker source must be a directory")
-    destination.mkdir(parents=True, exist_ok=False)
-    file_count = 0
-    total_bytes = 0
+def _validate_source_file(source: pathlib.Path, relative_path: str) -> tuple[pathlib.Path, str]:
+    if not isinstance(relative_path, str) or not relative_path or len(relative_path) > 4096 or "\0" in relative_path:
+        raise ValueError("Invalid selected source path")
+    normalized = relative_path.replace("\\", "/")
+    pure_path = pathlib.PurePosixPath(normalized)
+    windows_path = pathlib.PureWindowsPath(relative_path)
+    parts = [part for part in pure_path.parts if part not in ("", ".")]
+    if pure_path.is_absolute() or windows_path.is_absolute() or windows_path.drive or not parts or ".." in parts:
+        raise ValueError("Selected source path must stay inside the project")
+    if any(part.casefold() in _EXCLUDED_DIRS for part in parts) or any(
+        _excluded_file(pathlib.Path(part)) for part in parts
+    ):
+        raise ValueError("Selected source path is excluded")
+    if pathlib.PurePosixPath(*parts).as_posix().casefold() == "tools/registry.json":
+        raise ValueError("The live capability registry cannot be staged")
 
-    for current, dirnames, filenames in os.walk(source, topdown=True, followlinks=False):
+    candidate = source.joinpath(*parts)
+    current = source
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("Selected source path cannot contain a symbolic link")
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError("Selected source file is unavailable") from exc
+    if not resolved.is_relative_to(source) or not resolved.is_file():
+        raise ValueError("Selected source path must name a project file")
+    return resolved, pathlib.PurePosixPath(*parts).as_posix()
+
+
+def _copy_input_file(source_file: pathlib.Path, destination: pathlib.Path, totals: dict) -> None:
+    try:
+        size = source_file.stat().st_size
+    except OSError as exc:
+        raise WorkerRunError("Unable to inspect a worker input file") from exc
+    totals["files"] += 1
+    totals["bytes"] += size
+    if totals["files"] > MAX_COPY_FILES or totals["bytes"] > MAX_COPY_BYTES:
+        raise WorkerRunError("Worker input exceeds the configured copy limits")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source_file, destination)
+
+
+def _copy_task_workspace(source: pathlib.Path, destination: pathlib.Path, totals: dict) -> None:
+    workspace = source / "workspace"
+    if not workspace.exists():
+        return
+    if workspace.is_symlink() or not workspace.is_dir():
+        raise WorkerRunError("Task workspace is unavailable or unsafe")
+    for current, dirnames, filenames in os.walk(workspace, topdown=True, followlinks=False):
         current_path = pathlib.Path(current)
-        relative_dir = current_path.relative_to(source)
-        target_dir = destination / relative_dir
-        target_dir.mkdir(parents=True, exist_ok=True)
-        kept_dirs = []
-        for dirname in dirnames:
-            candidate = current_path / dirname
-            if dirname.casefold() in _EXCLUDED_DIRS or candidate.is_symlink():
-                continue
-            kept_dirs.append(dirname)
-            (target_dir / dirname).mkdir(parents=True, exist_ok=True)
-        dirnames[:] = kept_dirs
-
+        dirnames[:] = [
+            name for name in dirnames
+            if name.casefold() not in _EXCLUDED_DIRS
+            and not (current_path / name).is_symlink()
+        ]
         for filename in filenames:
             source_file = current_path / filename
             if source_file.is_symlink() or _excluded_file(source_file):
                 continue
-            try:
-                size = source_file.stat().st_size
-            except OSError as exc:
-                raise WorkerRunError("Unable to inspect a source file") from exc
-            file_count += 1
-            total_bytes += size
-            if file_count > MAX_COPY_FILES or total_bytes > MAX_COPY_BYTES:
-                raise WorkerRunError("Worker source exceeds the configured copy limits")
-            shutil.copyfile(source_file, target_dir / filename)
+            relative = pathlib.Path("workspace") / source_file.relative_to(workspace)
+            _copy_input_file(source_file, destination / relative, totals)
+
+
+def _stage_worker_inputs(
+    source: pathlib.Path,
+    destination: pathlib.Path,
+    source_paths: list[str] | None = None,
+) -> list[str]:
+    """Stage the minimal runtime template, task workspace, and explicit source files."""
+    if source_paths is None:
+        source_paths = []
+    if not isinstance(source_paths, list) or len(source_paths) > MAX_COPY_FILES:
+        raise ValueError("Selected source files must be a bounded list of relative paths")
+    destination.mkdir(parents=True, exist_ok=False)
+    totals = {"files": 0, "bytes": 0}
+    included = set()
+    runtime_source = PROJECT_ROOT / pathlib.PurePosixPath(WORKER_RUNTIME_PATH)
+    if not runtime_source.is_file() or runtime_source.is_symlink():
+        raise WorkerRunError("Minimal worker harness template is unavailable")
+    _copy_input_file(runtime_source, destination / pathlib.PurePosixPath(WORKER_RUNTIME_PATH), totals)
+    included.add(WORKER_RUNTIME_PATH)
+    _copy_task_workspace(source, destination, totals)
+    for relative_path in source_paths:
+        source_file, relative = _validate_source_file(source, relative_path)
+        if relative == "workspace" or relative.startswith("workspace/"):
+            raise ValueError("Workspace files are staged separately from selected source files")
+        if relative in included:
+            continue
+        _copy_input_file(source_file, destination / pathlib.PurePosixPath(relative), totals)
+        included.add(relative)
+    return sorted(included)
 
 
 def _run_storage_size(run_dir: pathlib.Path) -> int:
@@ -168,9 +226,13 @@ def create_worker_run(
     source_root: pathlib.Path | str | None = None,
     runs_root: pathlib.Path | str | None = None,
     run_id: str | None = None,
+    source_paths: list[str] | None = None,
 ) -> dict:
-    """Create independent baseline and mutable copies under a unique run directory."""
-    source = pathlib.Path(source_root or PROJECT_ROOT).resolve(strict=True)
+    """Create a minimal baseline and mutable copy from explicitly selected inputs."""
+    source = pathlib.Path(source_root or PROJECT_ROOT)
+    if source.is_symlink() or not source.is_dir():
+        raise WorkerRunError("Worker source must be a non-symlink directory")
+    source = source.resolve(strict=True)
     storage = pathlib.Path(runs_root or RUNS_DIR).resolve()
     selected_id = _validate_run_id(run_id or uuid.uuid4().hex)
     run_dir = storage / selected_id
@@ -178,12 +240,13 @@ def create_worker_run(
     baseline_dir = run_dir / "baseline"
     worker_dir = run_dir / "worker"
     try:
-        _copy_tree(source, baseline_dir)
-        _copy_tree(baseline_dir, worker_dir)
+        included_files = _stage_worker_inputs(source, baseline_dir, source_paths)
+        _stage_worker_inputs(baseline_dir, worker_dir, included_files)
         record = {
             "run_id": selected_id,
             "status": "created",
             "created_at": _now(),
+            "source_files": [path for path in included_files if path != WORKER_RUNTIME_PATH and not path.startswith("workspace/")],
             "started_at": None,
             "finished_at": None,
             "exit_code": None,
@@ -199,6 +262,7 @@ def create_worker_run(
         "run_dir": run_dir,
         "baseline_dir": baseline_dir,
         "worker_dir": worker_dir,
+        "source_files": [path for path in included_files if path != WORKER_RUNTIME_PATH and not path.startswith("workspace/")],
     }
 
 
@@ -292,12 +356,18 @@ def run_worker_task(
     run_id: str | None = None,
     source_root: pathlib.Path | str | None = None,
     runs_root: pathlib.Path | str | None = None,
+    source_paths: list[str] | None = None,
     timeout: float = 1800,
 ) -> dict:
-    """Run the task in Docker and retain the result, status, and host-computed patch."""
+    """Run a task against minimal, explicitly staged inputs and retain its patch."""
     if not isinstance(task, str) or not task.strip() or len(task) > MAX_TASK_CHARACTERS or "\0" in task:
         raise ValueError("Task must be non-empty and at most 20000 characters")
-    run = create_worker_run(source_root=source_root, runs_root=runs_root, run_id=run_id)
+    run = create_worker_run(
+        source_root=source_root,
+        runs_root=runs_root,
+        run_id=run_id,
+        source_paths=source_paths,
+    )
     record_path = run["run_dir"] / "run.json"
     record = json.loads(record_path.read_text(encoding="utf-8"))
     record.update({"status": "running", "started_at": _now()})
@@ -382,6 +452,7 @@ def run_worker_task(
             "status": record["status"],
             "run_dir": str(run["run_dir"]),
             "patch_path": str(patch_path),
+            "source_files": run["source_files"],
             "file_changes": [
                 {"path": item["path"], "status": item["status"]}
                 for item in changes
