@@ -24,7 +24,7 @@ _RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _RUNTIME_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _EVENT_TYPES = {
     "run_started", "progress", "tool_started", "tool_finished",
-    "validation", "task_finished", "error",
+    "validation", "task_finished", "task_plan", "error",
 }
 _EVENT_STATUSES = {
     "running", "success", "failure", "pending_review", "completed",
@@ -91,6 +91,16 @@ def _redact_text(value):
     return value
 
 
+def _redact_json_strings(value):
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, list):
+        return [_redact_json_strings(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_json_strings(item) for key, item in value.items()}
+    return value
+
+
 def _safe_timestamp(value):
     if not isinstance(value, str) or len(value) > 80:
         return None
@@ -132,6 +142,81 @@ def _safe_worker_runtime(value):
     if isinstance(reason, str):
         safe["reason"] = _compact_text(_redact_text(reason), 240)
     return safe
+
+
+def _safe_validation(value):
+    if not isinstance(value, dict) or value.get("status") not in (
+        "passed", "failed", "unverified", "not_run",
+    ):
+        return None
+    checks = value.get("checks")
+    if not isinstance(checks, list) or len(checks) > 12:
+        checks = []
+    safe_checks = []
+    for check in checks:
+        if not isinstance(check, dict):
+            continue
+        identifier = check.get("id")
+        status = check.get("status")
+        detail = check.get("detail")
+        if (
+            not isinstance(identifier, str)
+            or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", identifier)
+            or status not in ("passed", "failed", "unverified", "pending")
+        ):
+            continue
+        safe_checks.append({
+            "id": identifier,
+            "status": status,
+            "detail": _compact_text(_redact_text(detail), 240)
+            if isinstance(detail, str) else "",
+        })
+    tests_passed = value.get("tests_passed")
+    if not isinstance(tests_passed, bool):
+        tests_passed = None
+    return {
+        "status": value["status"],
+        "checks": safe_checks,
+        "tests_passed": tests_passed,
+    }
+
+
+def _safe_retry(value):
+    if not isinstance(value, dict) or not isinstance(value.get("attempted"), bool):
+        return None
+    safe = {"attempted": value["attempted"]}
+    for field in ("first_run_id", "fallback_run_id"):
+        run_id = value.get(field)
+        if isinstance(run_id, str) and _RUN_ID_RE.fullmatch(run_id):
+            safe[field] = run_id
+    outcome = value.get("outcome")
+    if outcome in ("passed", "failed"):
+        safe["outcome"] = outcome
+    reason = value.get("reason")
+    if isinstance(reason, str):
+        safe["reason"] = _compact_text(reason, 120)
+    return safe
+
+
+def _safe_workspace_sync(value):
+    if not isinstance(value, dict) or value.get("status") not in (
+        "applied", "unchanged", "blocked",
+    ):
+        return None
+    raw_paths = value.get("paths")
+    if not isinstance(raw_paths, list) or len(raw_paths) > 1000:
+        raw_paths = []
+    paths = []
+    for path in raw_paths:
+        if not isinstance(path, str):
+            continue
+        try:
+            relative = _validate_relative_path(path).as_posix()
+        except ObserverError:
+            continue
+        if relative.startswith("workspace/"):
+            paths.append(relative)
+    return {"status": value["status"], "paths": paths}
 
 
 class RunStore:
@@ -191,6 +276,15 @@ class RunStore:
         runtime = _safe_worker_runtime(record.get("worker_runtime"))
         if runtime is not None:
             safe_record["worker_runtime"] = runtime
+        validation = _safe_validation(record.get("validation"))
+        if validation is not None:
+            safe_record["validation"] = validation
+        retry = _safe_retry(record.get("retry"))
+        if retry is not None:
+            safe_record["retry"] = retry
+        workspace_sync = _safe_workspace_sync(record.get("workspace_sync"))
+        if workspace_sync is not None:
+            safe_record["workspace_sync"] = workspace_sync
         return safe_record
 
     def list_runs(self):
@@ -260,6 +354,16 @@ class RunStore:
                 "type": event["type"],
                 "summary": _compact_text(_redact_text(event["summary"]), 240),
             }
+            if event["type"] == "task_plan":
+                from isolated_worker.contracts import validate_task_plan
+
+                try:
+                    plan = validate_task_plan(event.get("plan"))
+                    safe_event["plan"] = validate_task_plan(_redact_json_strings(plan))
+                except ValueError:
+                    continue
+            elif "plan" in event:
+                continue
             tool = event.get("tool")
             if isinstance(tool, str) and _TOOL_RE.fullmatch(tool):
                 safe_event["tool"] = tool

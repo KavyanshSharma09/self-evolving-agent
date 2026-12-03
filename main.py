@@ -374,6 +374,10 @@ def _parse_worker_request(args: list[str]) -> tuple[str, list[str]]:
 
 def main(argv: list[str] | None = None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "--managed":
+        import supervisor
+
+        raise SystemExit(supervisor.main(["run", *args[1:]]))
     if args == ["review_tools"]:
         _cmd_review_tools()
         return
