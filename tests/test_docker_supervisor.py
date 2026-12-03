@@ -9,6 +9,7 @@ import pytest
 
 import supervisor
 import worker_runner
+import main
 
 
 def test_app_command_uses_only_declared_writable_mounts(tmp_path):
@@ -57,6 +58,21 @@ def test_unsafe_app_launch_configuration_is_rejected(tmp_path, mutation):
     mutation(command)
     with pytest.raises(supervisor.SupervisorError):
         supervisor.verify_app_command(command)
+
+
+def test_main_managed_flag_delegates_to_supervisor(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        supervisor,
+        "main",
+        lambda args: calls.append(args) or 0,
+    )
+
+    with pytest.raises(SystemExit) as result:
+        main.main(["--managed", "--worker", "Modify isolated worker"])
+
+    assert result.value.code == 0
+    assert calls == [["run", "--worker", "Modify isolated worker"]]
 
 
 def test_app_launch_rejects_writable_mount_outside_allowlist(tmp_path):

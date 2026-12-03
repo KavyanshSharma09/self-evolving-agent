@@ -82,6 +82,147 @@ def test_empty_added_and_deleted_files_have_patch_headers(tmp_path):
     assert "--- baseline/removed-empty.txt\n+++ /dev/null\n" in patch
 
 
+def test_workspace_sync_preflights_all_conflicts_before_writing(tmp_path):
+    source = tmp_path / "source"
+    baseline = tmp_path / "baseline"
+    worker = tmp_path / "worker"
+    for root in (source, baseline, worker):
+        (root / "workspace").mkdir(parents=True)
+    for root in (source, baseline):
+        (root / "workspace" / "a.txt").write_text("before-a", encoding="utf-8")
+        (root / "workspace" / "b.txt").write_text("before-b", encoding="utf-8")
+    (source / "workspace" / "b.txt").write_text("concurrent edit", encoding="utf-8")
+    (worker / "workspace" / "a.txt").write_text("worker-a", encoding="utf-8")
+    (worker / "workspace" / "b.txt").write_text("worker-b", encoding="utf-8")
+    changes = worker_runner.compute_file_changes(baseline, worker)
+
+    with pytest.raises(worker_runner.WorkerRunError, match="changed during"):
+        worker_runner._sync_workspace_changes(source, baseline, worker, changes)
+
+    assert (source / "workspace" / "a.txt").read_text(encoding="utf-8") == "before-a"
+    assert (source / "workspace" / "b.txt").read_text(encoding="utf-8") == "concurrent edit"
+
+
+def test_workspace_sync_persists_validated_worker_output(tmp_path):
+    source = tmp_path / "source"
+    baseline = tmp_path / "baseline"
+    worker = tmp_path / "worker"
+    for root in (source, baseline, worker):
+        (root / "workspace").mkdir(parents=True)
+    (worker / "workspace" / "result.txt").write_text("validated", encoding="utf-8")
+    changes = worker_runner.compute_file_changes(baseline, worker)
+
+    synced = worker_runner._sync_workspace_changes(source, baseline, worker, changes)
+
+    assert synced == ["workspace/result.txt"]
+    assert (source / "workspace" / "result.txt").read_text(encoding="utf-8") == "validated"
+
+
+def test_plan_replay_reports_docker_unavailability_as_unverified(monkeypatch, tmp_path):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_example.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    plan = {
+        "goal": "Check the output.",
+        "steps": [{"id": "test", "description": "Run a focused test."}],
+        "acceptance_checks": [{
+            "id": "focused-test",
+            "description": "The focused test passes.",
+            "input": {},
+            "expected": True,
+            "test_paths": ["tests/test_example.py"],
+        }],
+    }
+    monkeypatch.setattr(
+        worker_runner,
+        "run_worker_tests",
+        lambda *_args, **_kwargs: {
+            "ok": False,
+            "error": "docker_unavailable",
+        },
+    )
+
+    result = worker_runner._replay_task_plan(plan, tmp_path)
+
+    assert result["status"] == "unverified"
+    assert result["error"] == "docker_unavailable"
+    assert result["checks"][0]["status"] == "unverified"
+
+
+def test_worker_task_retries_only_master_validation_failures(monkeypatch, tmp_path):
+    runs_root = tmp_path / "runs"
+    attempts = []
+
+    def fake_run_once(_task, **_kwargs):
+        run_id = f"attempt{len(attempts) + 1}"
+        run_dir = runs_root / run_id
+        run_dir.mkdir(parents=True)
+        worker_runner._write_record(run_dir, {"run_id": run_id})
+        attempts.append(run_id)
+        if len(attempts) == 1:
+            return {
+                "ok": False,
+                "error": "master_validation_failed",
+                "status": "failed",
+                "run_id": run_id,
+                "run_dir": str(run_dir),
+            }
+        return {
+            "ok": True,
+            "status": "completed",
+            "run_id": run_id,
+            "run_dir": str(run_dir),
+        }
+
+    monkeypatch.setattr(worker_runner, "_run_worker_task_once", fake_run_once)
+    result = worker_runner.run_worker_task("Fix the failing check.", timeout=30)
+
+    assert attempts == ["attempt1", "attempt2"]
+    assert result["ok"] is True
+    assert result["retry"] == {
+        "attempted": True,
+        "first_run_id": "attempt1",
+        "outcome": "passed",
+    }
+    first_record = json.loads((runs_root / "attempt1" / "run.json").read_text())
+    assert first_record["retry"]["fallback_run_id"] == "attempt2"
+
+
+def test_worker_task_does_not_retry_infrastructure_failures(monkeypatch):
+    attempts = []
+
+    def fake_run_once(*_args, **_kwargs):
+        attempts.append(True)
+        return {"ok": False, "error": "docker_unavailable"}
+
+    monkeypatch.setattr(worker_runner, "_run_worker_task_once", fake_run_once)
+
+    result = worker_runner.run_worker_task("Run a task.", timeout=30)
+
+    assert len(attempts) == 1
+    assert result["retry"]["attempted"] is False
+    assert result["retry"]["reason"] == "failure_not_eligible"
+
+
+def test_worker_task_does_not_retry_path_policy_failures(monkeypatch):
+    attempts = []
+
+    def fake_run_once(*_args, **_kwargs):
+        attempts.append(True)
+        return {
+            "ok": False,
+            "error": "master_validation_failed",
+            "validation": {"status": "failed", "error": "invalid_test_paths"},
+        }
+
+    monkeypatch.setattr(worker_runner, "_run_worker_task_once", fake_run_once)
+
+    result = worker_runner.run_worker_task("Run a task.", timeout=30)
+
+    assert len(attempts) == 1
+    assert result["retry"]["attempted"] is False
+
+
 def test_run_ids_are_unique_and_reject_traversal(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
@@ -148,6 +289,7 @@ def test_run_copy_size_limit_leaves_no_partial_run(tmp_path, monkeypatch):
     runtime_package = runtime_root / "isolated_worker"
     runtime_package.mkdir()
     (runtime_package / "runtime.py").write_text("x", encoding="utf-8")
+    (runtime_package / "contracts.py").write_text("x", encoding="utf-8")
     runs = tmp_path / "runs"
     monkeypatch.setattr(worker_runner, "MAX_COPY_BYTES", 2)
     monkeypatch.setattr(worker_runner, "PROJECT_ROOT", runtime_root)
@@ -165,6 +307,7 @@ def _create_runtime_candidate(tmp_path, monkeypatch, test_status="success"):
     runtime_dir.mkdir(parents=True)
     runtime_file = runtime_dir / "runtime.py"
     runtime_file.write_text("VALUE = 1\n", encoding="utf-8")
+    (runtime_dir / "contracts.py").write_text("from pathlib import Path\n", encoding="utf-8")
     runs = tmp_path / "runs"
     monkeypatch.setattr(worker_runner, "PROJECT_ROOT", project)
     run = worker_runner.create_worker_run(project, runs, run_id="upgrade")
@@ -525,7 +668,8 @@ def test_real_worker_run_edits_only_selected_sources_and_returns_patch(tmp_path,
     source.mkdir()
     module_source = 'VALUE = "before"\n'
     (source / "module.py").write_text(module_source, encoding="utf-8")
-    (source / "test_module.py").write_text(
+    (source / "tests").mkdir()
+    (source / "tests" / "test_module.py").write_text(
         'from module import VALUE\n\ndef test_value_is_updated():\n    assert VALUE == "after"\n',
         encoding="utf-8",
     )
@@ -536,6 +680,24 @@ def test_real_worker_run_edits_only_selected_sources_and_returns_patch(tmp_path,
             message for message in messages
             if message["role"] == "user" and message["content"].startswith("Tool result:")
         ]
+        if not any(
+            message["role"] == "user"
+            and message["content"].startswith("The host accepted and recorded this plan.")
+            for message in messages
+        ):
+            return json.dumps({
+                "plan": {
+                    "goal": "Update module.py and verify its behavior.",
+                    "steps": [{"id": "edit", "description": "Update the module."}],
+                    "acceptance_checks": [{
+                        "id": "module-test",
+                        "description": "Run the supplied test.",
+                        "input": {},
+                        "expected": True,
+                        "test_paths": ["tests/test_module.py"],
+                    }],
+                }
+            })
         if not tool_results:
             return json.dumps({"tool": "worker_read_file", "args": {"path": "module.py"}})
         if len(tool_results) == 1:
@@ -546,7 +708,7 @@ def test_real_worker_run_edits_only_selected_sources_and_returns_patch(tmp_path,
         if len(tool_results) == 2:
             return json.dumps({
                 "tool": "worker_run_tests",
-                "args": {"paths": ["test_module.py"], "timeout": 30},
+                "args": {"paths": ["tests/test_module.py"], "timeout": 30},
             })
         return json.dumps({"final": "Updated module.py and verified its test."})
 
@@ -562,7 +724,7 @@ def test_real_worker_run_edits_only_selected_sources_and_returns_patch(tmp_path,
         run_id=secrets.token_hex(8),
         source_root=source,
         runs_root=tmp_path / "runs",
-        source_paths=["module.py", "test_module.py"],
+        source_paths=["module.py", "tests/test_module.py"],
         timeout=90,
     )
 

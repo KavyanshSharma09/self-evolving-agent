@@ -275,7 +275,8 @@ def test_mocked_model_round_trip_through_real_docker_relay(tmp_path):
         / "runtime.py",
         runtime_dir / "runtime.py",
     )
-    (work / "test_worker_environment.py").write_text(
+    (work / "tests").mkdir()
+    (work / "tests" / "test_worker_environment.py").write_text(
         "import os\n"
         "def test_scoped_environment_has_no_credentials():\n"
         "    for name in ('WORKER_RUN_TOKEN', 'API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'):\n"
@@ -286,10 +287,24 @@ def test_mocked_model_round_trip_through_real_docker_relay(tmp_path):
     def model_ask(messages, system, config):
         if any(message["content"].startswith("Tool result:") for message in messages):
             return json.dumps({"final": "mocked host reply"})
+        if any("The host accepted and recorded this plan." in message["content"] for message in messages):
+            return json.dumps({
+                "tool": "worker_run_tests",
+                "args": {"paths": ["tests/test_worker_environment.py"]},
+                "progress": "Checking the isolated worker environment.",
+            })
         return json.dumps({
-            "tool": "worker_run_tests",
-            "args": {"paths": ["test_worker_environment.py"]},
-            "progress": "Checking the isolated worker environment.",
+            "plan": {
+                "goal": "Verify the isolated worker environment.",
+                "steps": [{"id": "test", "description": "Run the environment test."}],
+                "acceptance_checks": [{
+                    "id": "environment",
+                    "description": "Check for credential isolation.",
+                    "input": {},
+                    "expected": True,
+                    "test_paths": ["tests/test_worker_environment.py"],
+                }],
+            }
         })
 
     broker = worker_gateway.HostBroker(
@@ -333,7 +348,8 @@ def test_mocked_model_round_trip_through_real_docker_relay(tmp_path):
         for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert [event["type"] for event in events] == [
-        "run_started", "progress", "tool_started", "tool_finished", "task_finished"
+        "run_started", "task_plan", "progress", "tool_started",
+        "tool_finished", "task_finished"
     ]
     assert list((broker.requests_dir).iterdir()) == []
     assert list((broker.responses_dir).iterdir()) == []

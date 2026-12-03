@@ -11,6 +11,22 @@ import pytest
 from isolated_worker import runtime as worker_runtime
 
 
+def _plan_reply(test_paths=None):
+    return json.dumps({
+        "plan": {
+            "goal": "Complete the requested task safely.",
+            "steps": [{"id": "inspect", "description": "Inspect the requested inputs."}],
+            "acceptance_checks": [{
+                "id": "result",
+                "description": "Confirm the requested result.",
+                "input": {},
+                "expected": True,
+                "test_paths": test_paths or [],
+            }],
+        }
+    })
+
+
 def test_minimal_runtime_uses_only_basic_tools_and_no_master_modules():
     tree = ast.parse(pathlib.Path(worker_runtime.__file__).read_text(encoding="utf-8"))
     imported = {
@@ -183,6 +199,7 @@ def test_gateway_rejects_host_or_url_overrides(monkeypatch):
 def test_agent_emits_events_and_completes_a_basic_tool_task(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(worker_runtime, "PROJECT_DIR", tmp_path)
     replies = iter([
+        _plan_reply(),
         json.dumps({
             "tool": "worker_write_file",
             "args": {"path": "result.txt", "content": "done"},
@@ -199,7 +216,10 @@ def test_agent_emits_events_and_completes_a_basic_tool_task(monkeypatch, tmp_pat
     assert result == "Saved result.txt."
     assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "done"
     event_types = [event[0][0] for event in events]
-    assert event_types == ["run_started", "progress", "tool_started", "tool_finished", "task_finished"]
+    assert event_types == [
+        "run_started", "task_plan", "progress", "tool_started",
+        "tool_finished", "task_finished",
+    ]
     assert "Progress: Writing the requested result." in capsys.readouterr().out
 
 
@@ -230,7 +250,9 @@ def test_worker_agent_stops_at_model_step_limit(monkeypatch):
         worker_runtime,
         "ask_model",
         lambda *_args: calls.append(True)
-        or json.dumps({"tool": "worker_list_files", "args": {"path": "."}}),
+        or (_plan_reply() if len(calls) == 1 else json.dumps({
+            "tool": "worker_list_files", "args": {"path": "."}
+        })),
     )
     monkeypatch.setattr(
         worker_runtime,
@@ -243,7 +265,25 @@ def test_worker_agent_stops_at_model_step_limit(monkeypatch):
         worker_runtime.run_agent("Keep going indefinitely.")
 
     assert len(calls) == worker_runtime.MAX_MODEL_STEPS
-    assert len(tool_calls) == worker_runtime.MAX_MODEL_STEPS - 1
+    assert len(tool_calls) == worker_runtime.MAX_MODEL_STEPS - 2
+
+
+def test_plan_parser_rejects_unsafe_or_excessive_test_paths():
+    with pytest.raises(ValueError, match="under tests"):
+        worker_runtime.parse_plan_reply(_plan_reply(["../outside.py"]))
+    plan = json.loads(_plan_reply())
+    plan["plan"]["acceptance_checks"] = [
+        {
+            "id": f"check-{index}",
+            "description": "Run a focused test.",
+            "input": {},
+            "expected": True,
+            "test_paths": [f"tests/test_{index}_{path}.py" for path in range(5)],
+        }
+        for index in range(2)
+    ]
+    with pytest.raises(ValueError, match="at most 8"):
+        worker_runtime.parse_plan_reply(json.dumps(plan))
 
 
 def test_model_reply_parser_rejects_non_object_and_unknown_shapes():
@@ -257,13 +297,17 @@ def test_model_reply_parser_rejects_non_object_and_unknown_shapes():
 
 def test_worker_reported_failure_exits_nonzero_for_master_fallback(monkeypatch, capsys):
     events = []
-    monkeypatch.setattr(
-        worker_runtime,
-        "ask_model",
-        lambda *_args: json.dumps({
+    replies = iter([
+        _plan_reply(),
+        json.dumps({
             "final": "The requested operation is unavailable.",
             "status": "failure",
         }),
+    ])
+    monkeypatch.setattr(
+        worker_runtime,
+        "ask_model",
+        lambda *_args: next(replies),
     )
     monkeypatch.setattr(
         worker_runtime,

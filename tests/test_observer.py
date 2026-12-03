@@ -148,6 +148,67 @@ def test_observer_exposes_only_sanitized_runtime_candidate_metadata(tmp_path, ob
     }
 
 
+def test_observer_sanitizes_plan_validation_retry_and_workspace_sync(tmp_path, observer):
+    run_dir = _create_run(tmp_path, "planned-review")
+    record_path = run_dir / "run.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["validation"] = {
+        "status": "passed",
+        "tests_passed": True,
+        "checks": [{
+            "id": "focused-test",
+            "status": "passed",
+            "detail": "API_KEY=example-not-a-real-key",
+        }],
+        "untrusted": "not exposed",
+    }
+    record["retry"] = {
+        "attempted": True,
+        "first_run_id": "first-run",
+        "outcome": "passed",
+        "untrusted": "not exposed",
+    }
+    record["workspace_sync"] = {
+        "status": "applied",
+        "paths": ["workspace/output.txt", "../../outside.txt"],
+    }
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    plan_event = {
+        "run_id": "planned-review",
+        "sequence": 4,
+        "timestamp": "2026-01-01T00:01:04+00:00",
+        "type": "task_plan",
+        "summary": "Plan accepted.",
+        "plan": {
+            "goal": "Avoid token=example-secret",
+            "steps": [{"id": "inspect", "description": "Inspect the requested inputs."}],
+            "acceptance_checks": [{
+                "id": "focused-test",
+                "description": "Run the focused test.",
+                "input": {},
+                "expected": True,
+                "test_paths": ["tests/test_example.py"],
+            }],
+        },
+    }
+    with (run_dir / "events.jsonl").open("a", encoding="utf-8") as event_file:
+        event_file.write(json.dumps(plan_event) + "\n")
+
+    _, detail = _get_json(f"{observer}/api/runs/planned-review")
+
+    assert detail["events"][-1]["plan"]["goal"] == "Avoid [REDACTED]"
+    assert detail["run"]["validation"]["checks"][0]["detail"] == "[REDACTED]"
+    assert detail["run"]["retry"] == {
+        "attempted": True,
+        "first_run_id": "first-run",
+        "outcome": "passed",
+    }
+    assert detail["run"]["workspace_sync"] == {
+        "status": "applied",
+        "paths": ["workspace/output.txt"],
+    }
+
+
 def test_file_api_reports_added_modified_deleted_and_complete_text_views(tmp_path, observer):
     _create_run(tmp_path, "file-review")
 

@@ -13,6 +13,8 @@ const runtimeStatus = document.querySelector("#runtimeStatus");
 const runtimeSummary = document.querySelector("#runtimeSummary");
 const runtimePromotion = document.querySelector("#runtimePromotion");
 const runtimeCommand = document.querySelector("#runtimeCommand");
+const taskPlan = document.querySelector("#taskPlan");
+const taskPlanContent = document.querySelector("#taskPlanContent");
 const patchDownload = document.querySelector("#patchDownload");
 const timeline = document.querySelector("#timeline");
 const fileList = document.querySelector("#fileList");
@@ -97,12 +99,59 @@ function renderFacts(run) {
     ["Finished", timestamp(run.finished_at)],
     ["Exit code", run.exit_code === null ? "Not recorded" : String(run.exit_code)],
   ];
+  if (run.validation) facts.push(["Master checks", humanLabel(run.validation.status)]);
+  if (run.workspace_sync) {
+    const workspaceStatus = humanLabel(run.workspace_sync.status);
+    const changedPaths = run.workspace_sync.paths.length;
+    facts.push([
+      "Workspace output",
+      changedPaths ? `${workspaceStatus} (${changedPaths} paths)` : workspaceStatus,
+    ]);
+  }
+  if (run.retry?.attempted) {
+    facts.push(["Last-known-good retry", humanLabel(run.retry.outcome || "attempted")]);
+  }
   for (const [label, value] of facts) {
     const fact = node("div", "run-fact");
     fact.append(node("span", "fact-label", label));
     fact.append(node("span", "fact-value", value));
     runFacts.append(fact);
   }
+}
+
+function renderTaskPlan(events, validation) {
+  const event = events.find((item) => item.type === "task_plan" && item.plan);
+  taskPlan.hidden = !event;
+  taskPlanContent.replaceChildren();
+  if (!event) return;
+
+  const plan = event.plan;
+  taskPlanContent.append(node("p", "plan-goal", plan.goal));
+  const steps = node("ol", "plan-steps");
+  for (const step of plan.steps) {
+    steps.append(node("li", "plan-step", `${step.id}: ${step.description}`));
+  }
+  taskPlanContent.append(steps);
+
+  const results = new Map(
+    (validation?.checks || []).map((check) => [check.id, check]),
+  );
+  const checks = node("ul", "plan-checks");
+  for (const check of plan.acceptance_checks) {
+    const item = node("li", "plan-check");
+    const result = results.get(check.id);
+    item.append(node("span", "plan-check-description", check.description));
+    item.append(
+      node(
+        "span",
+        `plan-check-status check-${result?.status || "pending"}`,
+        humanLabel(result?.status || "pending"),
+      ),
+    );
+    if (result?.detail) item.append(node("p", "plan-check-detail", result.detail));
+    checks.append(item);
+  }
+  taskPlanContent.append(checks);
 }
 
 function renderWorkerRuntime(run) {
@@ -246,6 +295,7 @@ async function selectRun(runId) {
     renderFacts(detail.run);
     renderWorkerRuntime(detail.run);
     renderTimeline(detail.events);
+    renderTaskPlan(detail.events, detail.run.validation);
     window.currentFiles = fileData.files;
     renderFiles(fileData.files);
     patchDownload.href = `/api/runs/${encodedId}/patch`;
