@@ -1,6 +1,8 @@
 import pathlib
 import shutil
 
+import pytest
+
 
 def test_permission_value_escalation_requires_approval():
     import harness
@@ -116,7 +118,7 @@ def test_agent_displays_progress_summary_without_raw_model_reply(monkeypatch, ca
     monkeypatch.setattr(agent_loop, "_ensure_migrated", lambda: None)
     monkeypatch.setattr(agent_loop, "list_available_tools", lambda: [])
     monkeypatch.setattr(agent_loop, "build_system_prompt", lambda _: "system")
-    monkeypatch.setattr(agent_loop, "ask", lambda history, system=None: next(replies))
+    monkeypatch.setattr(agent_loop, "ask", lambda history, system=None, timeout=None: next(replies))
     monkeypatch.setattr(agent_loop, "execute", lambda name, args: {"result": []})
 
     assert agent_loop.run_agent("complete the task") == "done"
@@ -135,7 +137,7 @@ def test_agent_can_continue_past_seven_model_turns(monkeypatch):
     monkeypatch.setattr(agent_loop, "_ensure_migrated", lambda: None)
     monkeypatch.setattr(agent_loop, "list_available_tools", lambda: [])
     monkeypatch.setattr(agent_loop, "build_system_prompt", lambda _: "system")
-    monkeypatch.setattr(agent_loop, "ask", lambda history, system=None: next(replies))
+    monkeypatch.setattr(agent_loop, "ask", lambda history, system=None, timeout=None: next(replies))
     monkeypatch.setattr(agent_loop, "execute", lambda name, args: {"result": []})
 
     assert agent_loop.run_agent("complete the task") == "done"
@@ -153,7 +155,7 @@ def test_agent_prompts_to_continue_after_ten_model_turns(monkeypatch):
     monkeypatch.setattr(agent_loop, "_ensure_migrated", lambda: None)
     monkeypatch.setattr(agent_loop, "list_available_tools", lambda: [])
     monkeypatch.setattr(agent_loop, "build_system_prompt", lambda _: "system")
-    monkeypatch.setattr(agent_loop, "ask", lambda history, system=None: next(replies))
+    monkeypatch.setattr(agent_loop, "ask", lambda history, system=None, timeout=None: next(replies))
     monkeypatch.setattr(agent_loop, "execute", lambda name, args: {"result": []})
     monkeypatch.setattr("sys.stdin", type("TTY", (), {"isatty": lambda self: True})())
     monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or "y")
@@ -174,7 +176,7 @@ def test_agent_stops_only_when_user_declines_more_steps(monkeypatch):
     monkeypatch.setattr(agent_loop, "_ensure_migrated", lambda: None)
     monkeypatch.setattr(agent_loop, "list_available_tools", lambda: [])
     monkeypatch.setattr(agent_loop, "build_system_prompt", lambda _: "system")
-    monkeypatch.setattr(agent_loop, "ask", lambda history, system=None: calls.append(True) or next(replies))
+    monkeypatch.setattr(agent_loop, "ask", lambda history, system=None, timeout=None: calls.append(True) or next(replies))
     monkeypatch.setattr(agent_loop, "execute", lambda name, args: {"result": []})
     monkeypatch.setattr("sys.stdin", type("TTY", (), {"isatty": lambda self: True})())
     monkeypatch.setattr("builtins.input", lambda _: "n")
@@ -195,7 +197,7 @@ def test_agent_requests_another_batch_every_ten_model_turns(monkeypatch):
     monkeypatch.setattr(agent_loop, "_ensure_migrated", lambda: None)
     monkeypatch.setattr(agent_loop, "list_available_tools", lambda: [])
     monkeypatch.setattr(agent_loop, "build_system_prompt", lambda _: "system")
-    monkeypatch.setattr(agent_loop, "ask", lambda history, system=None: next(replies))
+    monkeypatch.setattr(agent_loop, "ask", lambda history, system=None, timeout=None: next(replies))
     monkeypatch.setattr(agent_loop, "execute", lambda name, args: {"result": []})
     monkeypatch.setattr("sys.stdin", type("TTY", (), {"isatty": lambda self: True})())
     monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or "y")
@@ -215,7 +217,7 @@ def test_agent_continues_noninteractive_runs_without_prompting(monkeypatch):
     monkeypatch.setattr(agent_loop, "_ensure_migrated", lambda: None)
     monkeypatch.setattr(agent_loop, "list_available_tools", lambda: [])
     monkeypatch.setattr(agent_loop, "build_system_prompt", lambda _: "system")
-    monkeypatch.setattr(agent_loop, "ask", lambda history, system=None: next(replies))
+    monkeypatch.setattr(agent_loop, "ask", lambda history, system=None, timeout=None: next(replies))
     monkeypatch.setattr(agent_loop, "execute", lambda name, args: {"result": []})
     monkeypatch.setattr("sys.stdin", type("Pipe", (), {"isatty": lambda self: False})())
     monkeypatch.setattr(
@@ -224,6 +226,48 @@ def test_agent_continues_noninteractive_runs_without_prompting(monkeypatch):
     )
 
     assert agent_loop.run_agent("complete the task") == "done"
+
+
+def test_agent_stops_at_model_step_limit(monkeypatch):
+    import agent_loop
+
+    calls = []
+    monkeypatch.setattr(agent_loop, "_ensure_migrated", lambda: None)
+    monkeypatch.setattr(agent_loop, "list_available_tools", lambda: [])
+    monkeypatch.setattr(agent_loop, "build_system_prompt", lambda _: "system")
+    monkeypatch.setattr(
+        agent_loop,
+        "ask",
+        lambda history, system=None, timeout=None: calls.append(True)
+        or '{"tool":"search_capabilities","args":{"query":"task"}}',
+    )
+    monkeypatch.setattr(agent_loop, "execute", lambda *_args: {"result": []})
+    monkeypatch.setattr("sys.stdin", type("Pipe", (), {"isatty": lambda self: False})())
+
+    with pytest.raises(RuntimeError, match="step limit"):
+        agent_loop.run_agent("complete the task")
+
+    assert len(calls) == agent_loop.MAX_MODEL_STEPS
+
+
+def test_agent_caps_model_timeout_to_remaining_runtime(monkeypatch):
+    import agent_loop
+
+    time_values = iter([0.0, agent_loop.MAX_AGENT_RUNTIME_SECONDS - 0.5])
+    timeouts = []
+    monkeypatch.setattr(agent_loop.time, "monotonic", lambda: next(time_values))
+    monkeypatch.setattr(agent_loop, "_ensure_migrated", lambda: None)
+    monkeypatch.setattr(agent_loop, "list_available_tools", lambda: [])
+    monkeypatch.setattr(agent_loop, "build_system_prompt", lambda _: "system")
+    monkeypatch.setattr(
+        agent_loop,
+        "ask",
+        lambda history, system=None, timeout=None: timeouts.append(timeout)
+        or '{"final":"done"}',
+    )
+
+    assert agent_loop.run_agent("complete the task") == "done"
+    assert timeouts == [0.5]
 
 
 def test_execute_routes_model_capability_submission_through_validator(monkeypatch):
@@ -364,7 +408,7 @@ def test_agent_searches_capabilities_before_using_or_creating_tools(monkeypatch,
     monkeypatch.setattr(agent_loop, "list_available_tools", lambda: [])
     monkeypatch.setattr(agent_loop, "build_system_prompt", lambda _: "system")
 
-    def fake_ask(history, system=None):
+    def fake_ask(history, system=None, timeout=None):
         histories.append(list(history))
         return next(replies)
 

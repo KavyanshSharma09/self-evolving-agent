@@ -9,6 +9,10 @@ const runIdLabel = document.querySelector("#runId");
 const runHeading = document.querySelector("#runHeading");
 const runFacts = document.querySelector("#runFacts");
 const runError = document.querySelector("#runError");
+const runtimeStatus = document.querySelector("#runtimeStatus");
+const runtimeSummary = document.querySelector("#runtimeSummary");
+const runtimePromotion = document.querySelector("#runtimePromotion");
+const runtimeCommand = document.querySelector("#runtimeCommand");
 const patchDownload = document.querySelector("#patchDownload");
 const timeline = document.querySelector("#timeline");
 const fileList = document.querySelector("#fileList");
@@ -75,6 +79,9 @@ function renderRuns(runs) {
     const top = node("span", "run-choice-top");
     top.append(node("span", "run-choice-id", run.run_id));
     top.append(node("span", `status-label status-${run.status}`, humanLabel(run.status)));
+    if (run.worker_runtime?.candidate_status === "pending_review") {
+      top.append(node("span", "runtime-label", "Runtime review"));
+    }
     button.append(top);
     button.append(node("span", "run-choice-time", timestamp(run.finished_at)));
     button.addEventListener("click", () => selectRun(run.run_id));
@@ -95,6 +102,29 @@ function renderFacts(run) {
     fact.append(node("span", "fact-label", label));
     fact.append(node("span", "fact-value", value));
     runFacts.append(fact);
+  }
+}
+
+function renderWorkerRuntime(run) {
+  const runtime = run.worker_runtime;
+  runtimeStatus.hidden = !runtime;
+  runtimePromotion.hidden = !runtime || runtime.candidate_status !== "pending_review";
+  runtimeSummary.textContent = "";
+  runtimeCommand.textContent = "";
+  if (!runtime) return;
+
+  const active = runtime.active_sha256
+    ? `Active SHA-256: ${runtime.active_sha256}. `
+    : "Active runtime hash unavailable. ";
+  if (runtime.candidate_status === "pending_review") {
+    runtimeSummary.textContent = `${active}A changed, syntactically valid runtime candidate passed the worker test tool and is waiting for manual review.`;
+    runtimeCommand.textContent = `python main.py promote_worker_runtime ${run.run_id}`;
+  } else if (runtime.candidate_status === "promoted") {
+    runtimeSummary.textContent = `${active}The candidate from this run was manually approved.`;
+  } else if (runtime.candidate_status === "not_promotable") {
+    runtimeSummary.textContent = `${active}Runtime change was not eligible: ${runtime.reason || "task or test requirements were not met."}`;
+  } else {
+    runtimeSummary.textContent = `${active}No runtime changes were proposed in this run.`;
   }
 }
 
@@ -214,6 +244,7 @@ async function selectRun(runId) {
     if (selectionVersion !== runSelectionVersion || runId !== activeRunId) return;
     runHeading.textContent = humanLabel(detail.run.status);
     renderFacts(detail.run);
+    renderWorkerRuntime(detail.run);
     renderTimeline(detail.events);
     window.currentFiles = fileData.files;
     renderFiles(fileData.files);

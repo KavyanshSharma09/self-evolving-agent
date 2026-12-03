@@ -61,6 +61,7 @@ def test_ask_uses_gemini_native_api(monkeypatch):
 
     request = captured["request"]
     assert reply == "Hello from Gemini"
+    assert captured["timeout"] == response.DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS
     assert request.full_url.endswith("/interactions")
     assert request.get_header("X-goog-api-key") == "test-key"
     payload = json.loads(request.data)
@@ -206,3 +207,56 @@ def test_gemini_429_retries_after_provider_delay(monkeypatch):
         "output_text": "recovered"
     }
     assert starts == [0.0, 6.0]
+
+
+def test_openai_model_discovery_and_completion_use_finite_timeouts(monkeypatch):
+    import response
+
+    captured = {"model_timeouts": [], "completion_timeouts": []}
+
+    class FakeModels:
+        def list(self, timeout=None):
+            captured["model_timeouts"].append(timeout)
+            return type("ModelsResult", (), {"data": [type("Model", (), {"id": "test-model"})()]})()
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            captured["completion_timeouts"].append(kwargs["timeout"])
+            return type(
+                "CompletionResult",
+                (),
+                {
+                    "choices": [
+                        type(
+                            "Choice",
+                            (),
+                            {"message": type("Message", (), {"content": "ok"})()},
+                        )()
+                    ]
+                },
+            )()
+
+    fake_client = type(
+        "Client",
+        (),
+        {
+            "models": FakeModels(),
+            "chat": type("Chat", (), {"completions": FakeCompletions()})(),
+        },
+    )()
+    monkeypatch.setattr(response, "gemini_api_key", None)
+    monkeypatch.setattr(response, "worker_gateway_mode", False)
+    monkeypatch.setattr(response, "client", fake_client)
+    monkeypatch.setattr(response, "model", None)
+
+    messages = [{"role": "user", "content": "hello"}]
+    assert response.ask(messages) == "ok"
+    assert response.ask(messages, timeout=7) == "ok"
+
+    assert captured["model_timeouts"] == [
+        response.DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS
+    ]
+    assert captured["completion_timeouts"] == [
+        response.DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS,
+        7,
+    ]

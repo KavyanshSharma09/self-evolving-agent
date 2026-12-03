@@ -78,6 +78,48 @@ def test_authenticated_model_request_is_brokered_and_transcript_is_transient(rel
     assert not (run_dir / "events.jsonl").exists()
 
 
+def test_event_queue_tolerates_file_removed_during_size_check(tmp_path, monkeypatch):
+    exchange_dir = tmp_path / "exchange"
+    server = worker_gateway.create_relay_server(
+        exchange_dir, RUN_ID, RUN_TOKEN, host="127.0.0.1", port=0
+    )
+    events_dir = exchange_dir / "events"
+    removed_event = events_dir / "pending.json"
+    removed_event.write_text("pending", encoding="utf-8")
+    original_stat = pathlib.Path.stat
+    stat_calls = 0
+
+    def remove_during_stat(path, *args, **kwargs):
+        nonlocal stat_calls
+        if path == removed_event:
+            stat_calls += 1
+            if stat_calls == 2:
+                raise FileNotFoundError
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "stat", remove_during_stat)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        status, response = _request(
+            f"{base_url}/v1/events",
+            {
+                "run_id": RUN_ID,
+                "type": "progress",
+                "summary": "Worker continues.",
+            },
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+    assert status == 202
+    assert response == {"ok": True}
+    assert stat_calls == 2
+
+
 def test_gateway_rejects_bad_tokens_wrong_runs_and_forbidden_routes(relay_stack):
     _, _, base_url = relay_stack
     model_payload = {
@@ -185,7 +227,7 @@ def test_response_client_uses_only_private_gateway(monkeypatch):
     assert request.full_url == "http://worker-gateway:8765/v1/model"
     assert request.get_header("Authorization") == f"Bearer {RUN_TOKEN}"
     assert json.loads(request.data)["run_id"] == RUN_ID
-    assert captured["timeout"] == 380
+    assert captured["timeout"] == response.DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS
 
 
 def test_response_client_fails_closed_when_gateway_is_missing(monkeypatch):
@@ -225,26 +267,41 @@ def test_mocked_model_round_trip_through_real_docker_relay(tmp_path):
     run_dir.mkdir()
     work = tmp_path / "worker"
     work.mkdir()
-    project_root = pathlib.Path(sandbox.__file__).resolve().parent
-    shutil.copyfile(project_root / "response.py", work / "response.py")
-    shutil.copyfile(project_root / "worker_gateway.py", work / "worker_gateway.py")
-    (work / "main.py").write_text(
-        "import json, os\n"
-        "from response import ask\n"
-        "from worker_gateway import emit_worker_event\n"
-        "reply = ask([{'role': 'user', 'content': 'mocked request'}], system='safe')\n"
-        "emit_worker_event('progress', 'Mocked model request completed.')\n"
-        "print(json.dumps({'reply': reply, 'has_provider_key': bool(os.environ.get('GEMINI_API_KEY') or os.environ.get('API_KEY'))}))\n",
+    runtime_dir = work / "isolated_worker"
+    runtime_dir.mkdir()
+    shutil.copyfile(
+        pathlib.Path(__file__).resolve().parents[1]
+        / "isolated_worker"
+        / "runtime.py",
+        runtime_dir / "runtime.py",
+    )
+    (work / "test_worker_environment.py").write_text(
+        "import os\n"
+        "def test_scoped_environment_has_no_credentials():\n"
+        "    for name in ('WORKER_RUN_TOKEN', 'API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'):\n"
+        "        assert name not in os.environ\n",
         encoding="utf-8",
     )
+
+    def model_ask(messages, system, config):
+        if any(message["content"].startswith("Tool result:") for message in messages):
+            return json.dumps({"final": "mocked host reply"})
+        return json.dumps({
+            "tool": "worker_run_tests",
+            "args": {"paths": ["test_worker_environment.py"]},
+            "progress": "Checking the isolated worker environment.",
+        })
+
     broker = worker_gateway.HostBroker(
         run_dir,
         run_id,
-        model_ask=lambda messages, system, config: "mocked host reply",
+        model_ask=model_ask,
     )
     token = secrets.token_urlsafe(32)
     network_name = f"agent-worker-{run_id}"
     network = sandbox.create_worker_network(run_id)
+    if not network["ok"] and network.get("error") == "docker_unavailable":
+        pytest.skip("Docker daemon became unavailable before relay setup")
     assert network["ok"] is True, network
     relay = None
     broker.start()
@@ -270,13 +327,13 @@ def test_mocked_model_round_trip_through_real_docker_relay(tmp_path):
         sandbox.remove_worker_network(run_id)
 
     assert result["ok"] is True, result
-    output = json.loads(result["stdout"].strip())
-    assert output == {"reply": "mocked host reply", "has_provider_key": False}
+    assert result["stdout"].strip().endswith("FINAL: mocked host reply")
     events = [
         json.loads(line)
         for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
     ]
-    assert len(events) == 1
-    assert events[0]["summary"] == "Mocked model request completed."
+    assert [event["type"] for event in events] == [
+        "run_started", "progress", "tool_started", "tool_finished", "task_finished"
+    ]
     assert list((broker.requests_dir).iterdir()) == []
     assert list((broker.responses_dir).iterdir()) == []

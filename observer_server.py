@@ -10,7 +10,7 @@ import re
 import urllib.parse
 
 
-HOST = "127.0.0.1"
+HOST = os.environ.get("OBSERVER_HOST", "127.0.0.1")
 PORT = 8766
 MAX_RUN_RECORD_BYTES = 64 * 1024
 MAX_FILE_VIEW_BYTES = 2 * 1024 * 1024
@@ -21,6 +21,7 @@ MAX_EVENT_COUNT = 2000
 MAX_TREE_FILES = 10000
 MAX_TREE_BYTES = 256 * 1024 * 1024
 _RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_RUNTIME_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _EVENT_TYPES = {
     "run_started", "progress", "tool_started", "tool_finished",
     "validation", "task_finished", "error",
@@ -96,6 +97,43 @@ def _safe_timestamp(value):
     return _compact_text(value, 80) or None
 
 
+def _safe_worker_runtime(value):
+    if not isinstance(value, dict):
+        return None
+    active_hash = value.get("active_sha256")
+    candidate_hash = value.get("candidate_sha256")
+    candidate_status = value.get("candidate_status")
+    tests_passed = value.get("tests_passed")
+    if active_hash is not None and (
+        not isinstance(active_hash, str) or not _RUNTIME_HASH_RE.fullmatch(active_hash)
+    ):
+        active_hash = None
+    if candidate_hash is not None and (
+        not isinstance(candidate_hash, str)
+        or not _RUNTIME_HASH_RE.fullmatch(candidate_hash)
+    ):
+        candidate_hash = None
+    if candidate_status not in (
+        "unchanged", "pending_review", "not_promotable", "promoted"
+    ):
+        candidate_status = None
+    if not isinstance(tests_passed, bool):
+        tests_passed = None
+    safe = {
+        "active_sha256": active_hash,
+        "candidate_sha256": candidate_hash,
+        "candidate_status": candidate_status,
+        "tests_passed": tests_passed,
+    }
+    promoted_at = _safe_timestamp(value.get("promoted_at"))
+    if promoted_at:
+        safe["promoted_at"] = promoted_at
+    reason = value.get("reason")
+    if isinstance(reason, str):
+        safe["reason"] = _compact_text(_redact_text(reason), 240)
+    return safe
+
+
 class RunStore:
     """Read and validate finished run artifacts without following symlinks."""
 
@@ -141,7 +179,7 @@ class RunStore:
         exit_code = record.get("exit_code")
         if not isinstance(exit_code, int) or isinstance(exit_code, bool):
             exit_code = None
-        return {
+        safe_record = {
             "run_id": expected_id,
             "status": record["status"],
             "created_at": _safe_timestamp(record.get("created_at")),
@@ -150,6 +188,10 @@ class RunStore:
             "exit_code": exit_code,
             "error": error,
         }
+        runtime = _safe_worker_runtime(record.get("worker_runtime"))
+        if runtime is not None:
+            safe_record["worker_runtime"] = runtime
+        return safe_record
 
     def list_runs(self):
         if not self.root.is_dir() or self.root.is_symlink():

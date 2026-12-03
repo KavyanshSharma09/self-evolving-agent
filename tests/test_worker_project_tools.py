@@ -31,6 +31,46 @@ def test_worker_task_runs_agent_instead_of_recursively_starting_another_worker(
     assert "FINAL: tested" in capsys.readouterr().out
 
 
+def test_worker_cli_passes_only_explicit_source_files(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        main,
+        "_run_worker_task",
+        lambda task, source_paths=None: calls.append((task, source_paths)),
+    )
+
+    main.main([
+        "--worker",
+        "--files=agent_loop.py,tests/test_review_fixes.py",
+        "Improve the isolated harness",
+    ])
+
+    assert calls == [(
+        "Improve the isolated harness",
+        ["agent_loop.py", "tests/test_review_fixes.py"],
+    )]
+
+
+def test_worker_files_option_forces_worker_route(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        main,
+        "_run_task",
+        lambda task, force_worker=False, source_paths=None: calls.append(
+            (task, force_worker, source_paths)
+        ),
+    )
+
+    main.main([
+        "--worker-files=protocol.py",
+        "Update the worker instructions",
+    ])
+
+    assert calls == [
+        ("Update the worker instructions", True, ["protocol.py"])
+    ]
+
+
 def test_project_editing_tools_are_only_advertised_in_worker_mode(monkeypatch):
     monkeypatch.delenv("WORKER_RUN_ID", raising=False)
     master_tools = {item["name"] for item in harness.list_available_tools()}
@@ -149,7 +189,7 @@ def test_worker_prompt_explains_harness_edit_and_test_workflow():
     assert "Summarize confirmed files changed and test outcomes" in normalized
 
 
-def test_worker_project_tools_in_docker_copy(tmp_path):
+def test_minimal_worker_runtime_tools_in_docker_image(tmp_path):
     import sandbox
 
     docker_bin = shutil.which("docker")
@@ -165,32 +205,21 @@ def test_worker_project_tools_in_docker_copy(tmp_path):
     if image.returncode != 0:
         pytest.skip("Worker image has not been built")
 
-    project = tmp_path / "worker-copy"
+    project = tmp_path / "worker-project"
     project.mkdir()
-    source_root = pathlib.Path(__file__).resolve().parents[1]
-    for name in ("harness.py", "sandbox.py", "worker_gateway.py"):
-        shutil.copy2(source_root / name, project / name)
     (project / "test_sample.py").write_text(
         "def test_sample():\n    assert True\n", encoding="utf-8"
     )
-    (project / "main.py").write_text(
-        "import json\n"
-        "import sys\n"
-        "from pathlib import Path\n"
-        "sys.path.insert(0, '/workspace')\n"
-        "import harness\n"
-        "tools = {item['name'] for item in harness.list_available_tools()}\n"
-        "read_result = harness.execute('worker_read_file', {'path': 'test_sample.py'})\n"
-        "write_result = harness.execute('worker_write_file', "
-        "{'path': 'agent_loop.py', 'content': 'isolated edit\\n'})\n"
-        "Path('/tmp/outside.txt').write_text('outside', encoding='utf-8')\n"
-        "Path('/workspace/link.txt').symlink_to('/tmp/outside.txt')\n"
-        "link_result = harness.execute('worker_read_file', {'path': 'link.txt'})\n"
-        "test_result = harness.execute('worker_run_tests', "
-        "{'paths': ['test_sample.py'], 'timeout': 30})\n"
-        "print(json.dumps({'tools': sorted(tools), 'read': read_result, "
-        "'write': write_result, 'link': link_result, 'tests': test_result}))\n",
-        encoding="utf-8",
+    script = (
+        "import importlib.util, json\n"
+        "spec = importlib.util.spec_from_file_location('worker_runtime', '/opt/isolated_worker/runtime.py')\n"
+        "runtime = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(runtime)\n"
+        "read = runtime.read_file('test_sample.py')\n"
+        "write = runtime.write_file('agent_loop.py', 'isolated edit\\n')\n"
+        "escape = runtime.write_file('../outside.py', 'no')\n"
+        "tests = runtime.run_tests(['test_sample.py'], timeout=30)\n"
+        "print(json.dumps({'read': read, 'write': write, 'escape': escape, 'tests': tests}))\n"
     )
     command = [
         docker_bin, "run", "--rm", "--network", "none",
@@ -198,8 +227,9 @@ def test_worker_project_tools_in_docker_copy(tmp_path):
         "--user", "65534:65534", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges:true", "--read-only",
         "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=128m",
-        "-v", f"{project}:/workspace:rw", "-w", "/workspace",
-        "-e", "WORKER_RUN_ID=toolstest1", sandbox.WORKER_IMAGE, "/workspace/main.py",
+        "-v", f"{project}:/workspace/project:rw", "-w", "/workspace/project",
+        "-e", "WORKER_PROJECT_DIR=/workspace/project",
+        sandbox.WORKER_IMAGE, "-c", script,
     ]
     result = subprocess.run(
         command, capture_output=True, text=True, timeout=60, check=False
@@ -207,10 +237,9 @@ def test_worker_project_tools_in_docker_copy(tmp_path):
 
     assert result.returncode == 0, result.stderr
     output = json.loads(result.stdout.strip())
-    assert "worker_write_file" in output["tools"]
     assert output["read"]["content"].startswith("def test_sample")
     assert output["write"]["ok"] is True
-    assert output["link"]["error"] == "path_escape"
+    assert output["escape"]["error"] == "path_escape"
     assert output["tests"]["ok"] is True, output["tests"]
-    assert "1 passed" in output["tests"]["stdout"]
+    assert "1 passed" in output["tests"]["output"]
     assert (project / "agent_loop.py").read_text(encoding="utf-8") == "isolated edit\n"

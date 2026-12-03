@@ -325,10 +325,14 @@ def create_relay_server(exchange_dir, run_id: str, run_token: str, host="127.0.0
                     raise OverflowError("Run event limit reached")
                 filename = f"{event_id:06d}-{secrets.token_hex(16)}.json"
                 path = events_dir / filename
-                queued_bytes = sum(
-                    item.stat().st_size for item in events_dir.iterdir()
-                    if item.is_file() and not item.is_symlink()
-                )
+                queued_bytes = 0
+                for item in events_dir.iterdir():
+                    try:
+                        if not item.is_file() or item.is_symlink():
+                            continue
+                        queued_bytes += item.stat().st_size
+                    except FileNotFoundError:
+                        continue
                 if queued_bytes + len(encoded) > MAX_EVENT_QUEUE_BYTES:
                     raise OverflowError("Run event queue limit reached")
                 _write_json_atomic(path, event, MAX_EVENT_REQUEST_BYTES)

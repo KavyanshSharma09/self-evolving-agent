@@ -1,11 +1,14 @@
 import json
 import sys
-from response import ask
+import time
+from response import ask, DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS
 from protocol import parser, build_system_prompt, build_worker_system_prompt
 from harness import execute, list_available_tools, load_registry, save_registry, _migrate_flat_tools
 from worker_gateway import emit_worker_event, worker_mode
 
 STEPS_PER_BATCH = 10
+MAX_MODEL_STEPS = 50
+MAX_AGENT_RUNTIME_SECONDS = 900
 
 
 def _continue_after_step_batch() -> bool:
@@ -40,8 +43,17 @@ def run_agent(task: str, *, allowed_tools: set[str] | None = None) -> str:
     searched_capabilities = False
     steps_in_batch = 0
     total_steps = 0
+    started_at = time.monotonic()
 
     while True:
+        remaining_runtime = MAX_AGENT_RUNTIME_SECONDS - (
+            time.monotonic() - started_at
+        )
+        if remaining_runtime <= 0:
+            message = f"Agent stopped after reaching its {MAX_AGENT_RUNTIME_SECONDS}-second runtime limit"
+            if is_worker:
+                emit_worker_event("error", message, status="failure")
+            raise RuntimeError(message)
         # Refresh available tools on every turn so registry changes are visible
         available = list_available_tools()
         if allowed_tools is not None:
@@ -60,8 +72,25 @@ read the live project, harness, registry, or installed capabilities. If the task
 requires those changes, explain that the isolated worker is unavailable. Do not
 claim to have changed files outside the workspace.
 """
-        print("Thinking...", flush=True)
-        reply = ask(history, system=system)
+        request_timeout = min(
+            DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS, remaining_runtime
+        )
+        print(
+            f"Thinking... waiting for model response (up to {request_timeout:g}s).",
+            flush=True,
+        )
+        try:
+            reply = ask(history, system=system, timeout=request_timeout)
+        except Exception as exc:
+            if is_worker:
+                emit_worker_event(
+                    "error",
+                    f"Model request failed ({type(exc).__name__}).",
+                    status="failure",
+                )
+            raise RuntimeError(
+                f"Model request failed ({type(exc).__name__})"
+            ) from exc
         steps_in_batch += 1
         total_steps += 1
         history.append({"role": "assistant", "content": reply})
@@ -71,6 +100,11 @@ claim to have changed files outside the workspace.
         except ValueError as e:
             if is_worker:
                 emit_worker_event("error", "The model returned an invalid response.", status="failure")
+            if total_steps >= MAX_MODEL_STEPS:
+                message = f"Agent stopped after reaching its {MAX_MODEL_STEPS}-step limit"
+                if is_worker:
+                    emit_worker_event("error", message, status="failure")
+                raise RuntimeError(message)
             history.append({"role": "user", "content": f"invalid reply: {e}. Reply with exactly one JSON object."})
             if steps_in_batch >= STEPS_PER_BATCH:
                 if not _continue_after_step_batch():
@@ -87,6 +121,12 @@ claim to have changed files outside the workspace.
             if is_worker:
                 emit_worker_event("task_finished", "Worker task completed.", status="success")
             return action["final"]
+
+        if total_steps >= MAX_MODEL_STEPS:
+            message = f"Agent stopped after reaching its {MAX_MODEL_STEPS}-step limit"
+            if is_worker:
+                emit_worker_event("error", message, status="failure")
+            raise RuntimeError(message)
 
         name, args = action["tool"], action["args"]
         print("Working...", flush=True)

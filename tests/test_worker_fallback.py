@@ -108,7 +108,7 @@ def test_restricted_agent_never_dispatches_hidden_tools_or_migrates_registry(mon
         ],
     )
 
-    def fake_ask(history, system):
+    def fake_ask(history, system, timeout=None):
         prompts.append(system)
         return next(replies)
 

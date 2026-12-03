@@ -26,7 +26,8 @@ def test_candidate_examples_use_disposable_workspace_copies(monkeypatch, tmp_pat
     monkeypatch.setattr(harness, "WORKSPACE_DIR", workspace)
     seen_workspaces = []
 
-    def fake_run_tool(entry, payload, timeout, cwd):
+    def fake_run_tool(entry, payload, timeout, cwd, *, require_docker=False):
+        assert require_docker is True
         candidate_workspace = pathlib.Path(cwd)
         seen_workspaces.append(candidate_workspace)
         assert (candidate_workspace / "source.txt").read_text(encoding="utf-8") == "preserve me"
@@ -44,6 +45,87 @@ def test_candidate_examples_use_disposable_workspace_copies(monkeypatch, tmp_pat
     assert len(set(seen_workspaces)) == 3
     assert not (workspace / "candidate-output.txt").exists()
     assert (workspace / "source.txt").read_text(encoding="utf-8") == "preserve me"
+
+
+def test_candidate_validation_requires_docker(monkeypatch, tmp_path):
+    candidate = tmp_path / "candidate.py"
+    candidate.write_text("pass", encoding="utf-8")
+    monkeypatch.setattr(sandbox, "is_docker_available", lambda: False)
+    monkeypatch.setattr(
+        sandbox,
+        "_run_tool_subprocess",
+        lambda *_args, **_kwargs: pytest.fail("candidate code must not run locally"),
+    )
+
+    result = harness._run_validation_example(candidate, {})
+
+    assert result["ok"] is False
+    assert result["error"] == "docker_unavailable"
+
+
+@pytest.mark.parametrize("permissions", [
+    [],
+    "network",
+    {"network": "yes"},
+    {"subprocess": 1},
+])
+def test_manifest_rejects_malformed_permissions(permissions):
+    manifest = {
+        "name": "safe_tool",
+        "version": "1.0.0",
+        "description": "A valid capability description",
+        "input_schema": {"type": "object", "properties": {}},
+        "output_schema": {"type": "object", "properties": {}},
+        "examples": [{"input": {}, "output": {}}],
+        "permissions": permissions,
+    }
+
+    result = harness._validate_manifest(manifest, {})
+
+    assert result["ok"] is False
+    assert any("permissions" in detail for detail in result["details"])
+
+
+def test_permission_escalation_rejects_malformed_permissions():
+    result = harness._check_permission_escalation("safe_tool", [], {})
+
+    assert result["ok"] is False
+    assert result["details"] == ["permissions must be an object"]
+
+
+def test_call_tool_surfaces_subprocess_fallback_warning(monkeypatch):
+    registry = {
+        "safe_tool": {
+            "active": "1.0.0",
+            "quarantined": False,
+            "stats": {},
+            "versions": {"1.0.0": {"healthy": True}},
+        }
+    }
+    manifest = {
+        "_entry": "safe_tool.py",
+        "_version": "1.0.0",
+        "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"},
+    }
+    monkeypatch.setattr(harness, "load_registry", lambda: registry)
+    monkeypatch.setattr(harness, "_scan_versioned", lambda _registry: {"safe_tool": manifest})
+    monkeypatch.setattr(harness, "_schema_error", lambda *_args: None)
+    monkeypatch.setattr(harness, "save_registry", lambda _registry: None)
+    monkeypatch.setattr(
+        harness,
+        "run_tool",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "output": {"value": 1},
+            "sandbox_warning": "Docker unavailable; subprocess fallback used.",
+        },
+    )
+
+    result = harness.call_tool("safe_tool", {})
+
+    assert result["result"] == {"value": 1}
+    assert result["warning"] == "Docker unavailable; subprocess fallback used."
 
 
 def test_workflow_requires_schemas_and_rejects_missing_tools():

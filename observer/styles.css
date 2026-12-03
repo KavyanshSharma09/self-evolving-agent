@@ -37,6 +37,11 @@
   text-rendering: optimizeLegibility;
 }
 
+.runtime-label {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 html,
 body {
   min-height: 100%;
@@ -288,7 +293,8 @@ h1 {
 .status-label,
 .file-change,
 .file-status,
-.event-status {
+.event-status,
+.runtime-label {
   display: inline-flex;
   align-items: center;
   border-radius: var(--radius-small);
@@ -365,6 +371,38 @@ h1 {
   display: grid;
   gap: var(--space-1);
   min-width: 0;
+}
+
+.runtime-status {
+  margin-top: var(--space-4);
+  padding: var(--space-3);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-small);
+  background: var(--panel-strong);
+}
+
+.runtime-status h3 {
+  margin: 0 0 var(--space-2);
+  font-size: 15px;
+}
+
+.runtime-status p {
+  margin: var(--space-2) 0 0;
+  color: var(--ink-soft);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.runtime-status code {
+  display: inline-block;
+  margin-top: var(--space-1);
+  padding: 3px 6px;
+  border-radius: var(--radius-small);
+  background: var(--code-bg);
+  color: var(--ink);
+  font-family: var(--font-code);
+  overflow-wrap: anywhere;
 }
 
 .fact-label {

@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 import threading
@@ -27,6 +28,7 @@ model = os.getenv("MODEL") or ("gemini-flash-lite-latest" if gemini_api_key else
 GEMINI_MIN_REQUEST_INTERVAL_SECONDS = 4.0
 GEMINI_MAX_429_RETRIES = 1
 GEMINI_MAX_RETRY_WAIT_SECONDS = 120.0
+DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS = 120
 _gemini_request_lock = threading.Lock()
 _gemini_last_request_at = None
 _gemini_retry_not_before = 0.0
@@ -241,6 +243,7 @@ def _ask_worker_gateway(
     messages: list[ChatCompletionMessageParam],
     system: str,
     generation_config: dict[str, object] | None,
+    timeout: float,
 ) -> str:
     run_id = os.getenv("WORKER_RUN_ID", "")
     run_token = os.getenv("WORKER_RUN_TOKEN", "")
@@ -279,7 +282,7 @@ def _ask_worker_gateway(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=380) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read(132 * 1024 + 1)
         if len(raw) > 132 * 1024:
             raise RuntimeError("Worker model gateway response is too large")
@@ -309,17 +312,35 @@ def ask(
 ) -> str:
     """Send the conversation to the model, return its reply as plain text."""
     global model
+    request_timeout = (
+        DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS if timeout is None else timeout
+    )
+    if (
+        isinstance(request_timeout, bool)
+        or not isinstance(request_timeout, (int, float))
+        or not math.isfinite(request_timeout)
+        or request_timeout <= 0
+    ):
+        raise ValueError("Model request timeout must be a positive number")
     if worker_gateway_mode or os.getenv("WORKER_RUN_ID"):
-        return _ask_worker_gateway(messages, system, generation_config)
+        return _ask_worker_gateway(
+            messages, system, generation_config, timeout=request_timeout
+        )
     if gemini_api_key:
-        return _ask_gemini(messages, system, generation_config, timeout=timeout or 120)
+        return _ask_gemini(
+            messages, system, generation_config, timeout=request_timeout
+        )
+    if client is None:
+        raise RuntimeError("Model client is unavailable")
     if model is None:
-        model = client.models.list(timeout=timeout).data[0].id if timeout else client.models.list().data[0].id
+        model = client.models.list(timeout=request_timeout).data[0].id
     full: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": system},
         *messages,
     ]
-    response = client.chat.completions.create(model=model, messages=full, timeout=timeout)
+    response = client.chat.completions.create(
+        model=model, messages=full, timeout=request_timeout
+    )
     return response.choices[0].message.content or ""
     
 

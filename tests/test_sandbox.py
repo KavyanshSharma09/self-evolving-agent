@@ -128,9 +128,62 @@ class TestStaticSecurityCheck:
         monkeypatch.setattr(harness, "WORKSPACE_DIR", ws)
 
         code = "print('hello from sandbox')"
+        monkeypatch.setattr(sandbox, "is_docker_available", lambda: True)
+        monkeypatch.setattr(sandbox, "_backup_workspace", lambda _cwd: None)
+        monkeypatch.setattr(
+            sandbox,
+            "_run_raw_docker",
+            lambda *_args, **_kwargs: {
+                "ok": True,
+                "stdout": "hello from sandbox\n",
+                "stderr": "",
+                "exit_code": 0,
+            },
+        )
         res = harness.execute("run_code", {"code": code})
         assert res["ok"] is True
         assert "hello from sandbox" in res["stdout"]
+
+    @pytest.mark.parametrize("code", [
+        "import os\nos.system('echo unsafe')",
+        "import os\nos.popen('echo unsafe')",
+    ])
+    def test_static_check_rejects_os_process_calls(self, code):
+        manifest = {"permissions": {}}
+        result = harness._static_check(code, manifest)
+        assert result["ok"] is False
+        assert any("OS process call" in detail for detail in result["details"])
+
+    def test_run_code_never_falls_back_to_subprocess(self, monkeypatch, tmp_path):
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        monkeypatch.setattr(harness, "WORKSPACE_DIR", workspace)
+        monkeypatch.setattr(sandbox, "is_docker_available", lambda: False)
+        monkeypatch.setattr(
+            sandbox,
+            "_run_raw_subprocess",
+            lambda *_args, **_kwargs: pytest.fail("untrusted code must not run locally"),
+        )
+
+        result = harness.execute("run_code", {"code": "print('no local run')"})
+
+        assert result["ok"] is False
+        assert result["error"] == "docker_unavailable"
+
+    def test_require_docker_never_falls_back_to_subprocess(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sandbox, "is_docker_available", lambda: False)
+        monkeypatch.setattr(
+            sandbox,
+            "_run_tool_subprocess",
+            lambda *_args, **_kwargs: pytest.fail("candidate code must not run locally"),
+        )
+
+        result = sandbox.run_tool(
+            str(tmp_path / "candidate.py"), {}, require_docker=True
+        )
+
+        assert result["ok"] is False
+        assert result["error"] == "docker_unavailable"
 
     def test_ast_fallback_static_check(self):
         """Static check via AST catches forbidden modules accurately."""
@@ -169,7 +222,7 @@ class TestDockerSandboxBackend:
         assert sandbox.is_docker_enabled() is False
 
     def test_docker_backend_routes_and_handles_unavailable(self, monkeypatch, tmp_path):
-        """When USE_DOCKER is enabled, run_tool routes to docker and handles availability cleanly."""
+        """Docker unavailability uses the reported best-effort fallback for ordinary tools."""
         monkeypatch.setenv("USE_DOCKER", "true")
         script = tmp_path / "test_tool.py"
         script.write_text("import sys, json; print(json.dumps({'status': 'ok'}))")
@@ -179,12 +232,26 @@ class TestDockerSandboxBackend:
         assert isinstance(res, dict)
         assert "ok" in res
         if not sandbox.is_docker_available():
-            # If Docker daemon is not active on the machine, returns structured error
-            assert res["ok"] is False
-            assert res["error"] in ("docker_unavailable", "docker_error")
+            assert res["ok"] is True
+            assert res["output"] == {"status": "ok"}
+            assert "sandbox_warning" in res
         else:
             assert res["ok"] is True
             assert res["output"] == {"status": "ok"}
+
+    def test_docker_unavailable_fallback_is_reported(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("USE_DOCKER", "true")
+        monkeypatch.setattr(sandbox, "is_docker_available", lambda: False)
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        script = tmp_path / "tool.py"
+        script.write_text("import json; print(json.dumps({'status': 'ok'}))")
+
+        result = sandbox.run_tool(str(script), {}, cwd=str(workspace))
+
+        assert result["ok"] is True
+        assert result["output"] == {"status": "ok"}
+        assert "best-effort subprocess sandbox" in result["sandbox_warning"]
 
     def test_docker_command_is_hardened_and_workspace_is_backed_up(
         self, monkeypatch, tmp_path

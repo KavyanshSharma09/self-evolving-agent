@@ -26,12 +26,14 @@ def test_worker_task_can_be_reviewed_without_changing_live_harness_or_registry(
     runs_root = tmp_path / "runs"
     task = "Modify the agent harness and registry in an isolated copy"
 
-    def fake_run_worker_task(received_task):
+    def fake_run_worker_task(received_task, source_paths=None):
         assert received_task == task
+        assert source_paths == ["harness.py"]
         run = main.worker_runner.create_worker_run(
             source_root=project_root,
             runs_root=runs_root,
             run_id="reviewflow1",
+            source_paths=source_paths,
         )
         worker_harness = run["worker_dir"] / "harness.py"
         worker_harness.write_bytes(worker_harness.read_bytes() + b"\n# isolated review edit\n")
@@ -92,7 +94,7 @@ def test_worker_task_can_be_reviewed_without_changing_live_harness_or_registry(
     monkeypatch.setattr(main.worker_runner, "run_worker_task", fake_run_worker_task)
     assert main._should_route_to_worker(task)
     assert not main._should_route_to_worker("Calculate the average in a workspace CSV")
-    main.main([task])
+    main.main(["--worker-files=harness.py", task])
     output = capsys.readouterr().out
     assert "Worker run status: completed" in output
     assert "No changes were applied to the master" in output
@@ -112,7 +114,7 @@ def test_worker_task_can_be_reviewed_without_changing_live_harness_or_registry(
         files = _get_json(f"{base_url}/api/runs/reviewflow1/files")["files"]
         changes = {item["path"]: item["status"] for item in files}
         assert changes["harness.py"] == "modified"
-        assert changes["tools/registry.json"] == "modified"
+        assert changes["tools/registry.json"] == "added"
         assert changes["workspace/worker-note.txt"] == "added"
 
         query = urllib.parse.urlencode({"path": "harness.py"})
@@ -144,6 +146,51 @@ def test_observer_cli_starts_read_only_server(monkeypatch):
     assert started == [True]
 
 
+def test_worker_runtime_task_auto_selects_runtime_and_focused_test(monkeypatch, capsys):
+    captured = []
+    monkeypatch.setattr(
+        main.worker_runner,
+        "run_worker_task",
+        lambda task, source_paths=None: captured.append((task, source_paths))
+        or {
+            "ok": True,
+            "status": "completed",
+            "run_id": "runtimeauto1",
+            "file_changes": [],
+        },
+    )
+
+    main.main(["Fix the isolated worker runtime"])
+
+    assert captured == [
+        (
+            "Fix the isolated worker runtime",
+            ["isolated_worker/runtime.py", "tests/test_worker_runtime.py"],
+        )
+    ]
+    assert "Selected source files:" in capsys.readouterr().out
+
+
+def test_source_inference_skips_unsafe_and_secret_paths(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    (project / "isolated_worker").mkdir(parents=True)
+    (project / "tests").mkdir()
+    (project / "isolated_worker" / "runtime.py").write_text("", encoding="utf-8")
+    (project / "tests" / "test_worker_runtime.py").write_text("", encoding="utf-8")
+    (project / ".env").write_text("secret", encoding="utf-8")
+    monkeypatch.setattr(main.worker_runner, "PROJECT_ROOT", project)
+
+    selected = main._infer_worker_source_paths(
+        "Update isolated_worker/runtime.py and tests/test_worker_runtime.py; "
+        "do not include .env or ../outside.py."
+    )
+
+    assert selected == [
+        "isolated_worker/runtime.py",
+        "tests/test_worker_runtime.py",
+    ]
+
+
 def test_main_keeps_workspace_tasks_on_master_and_supports_forced_worker(
     monkeypatch, capsys
 ):
@@ -153,7 +200,7 @@ def test_main_keeps_workspace_tasks_on_master_and_supports_forced_worker(
     monkeypatch.setattr(
         main.worker_runner,
         "run_worker_task",
-        lambda task: worker_tasks.append(task) or {
+        lambda task, source_paths=None: worker_tasks.append(task) or {
             "ok": True,
             "status": "completed",
             "run_id": "forcedrun1",

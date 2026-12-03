@@ -197,7 +197,13 @@ def _backup_workspace(cwd) -> pathlib.Path:
 # Subprocess execution functions
 # ---------------------------------------------------------------------------
 
-def _run_tool_subprocess(entry, payload: dict, timeout: float = 5.0, cwd: str = None, env_extra: dict = None) -> dict:
+def _run_tool_subprocess(
+    entry,
+    payload: dict,
+    timeout: float = 5.0,
+    cwd: str | None = None,
+    env_extra: dict | None = None,
+) -> dict:
     """Run a Python file in a subprocess with workspace confinement."""
     work_dir = cwd
     cleanup = False
@@ -316,7 +322,13 @@ def _run_raw_subprocess(entry, timeout: float = 10.0, cwd=None) -> dict:
 # Docker execution functions
 # ---------------------------------------------------------------------------
 
-def _run_tool_docker(entry, payload: dict, timeout: float = 5.0, cwd: str = None, env_extra: dict = None) -> dict:
+def _run_tool_docker(
+    entry,
+    payload: dict,
+    timeout: float = 5.0,
+    cwd: str | None = None,
+    env_extra: dict | None = None,
+) -> dict:
     """Run a Python file in a hardened Docker container."""
     docker_bin = shutil.which("docker")
     if not docker_bin or not is_docker_available():
@@ -758,7 +770,7 @@ def _worker_container_command(
         "-e", f"WORKER_GATEWAY_URL={gateway_url}",
         "-e", f"WORKER_RUN_TOKEN={run_token}",
         "-e", "WORKER_PROJECT_DIR=/workspace/project",
-        WORKER_IMAGE, "/opt/isolated_worker/runtime.py", task,
+        WORKER_IMAGE, "/workspace/project/isolated_worker/runtime.py", task,
     ]
 
 
@@ -771,7 +783,7 @@ def run_worker_container(
     timeout: float = 1800,
     network_name: str | None = None,
 ) -> dict:
-    """Run the image-baked minimal harness; never use the subprocess fallback."""
+    """Run the staged minimal harness; never use the subprocess fallback."""
     try:
         expected_network = _worker_network_name(run_id)
     except ValueError as exc:
@@ -840,10 +852,19 @@ def run_worker_container(
 # Public Entrypoints (router)
 # ---------------------------------------------------------------------------
 
-def run_tool(entry, payload: dict, timeout: float = 5.0, cwd: str = None, env_extra: dict = None) -> dict:
+def run_tool(
+    entry,
+    payload: dict,
+    timeout: float = 5.0,
+    cwd: str | None = None,
+    env_extra: dict | None = None,
+    *,
+    require_docker: bool = False,
+) -> dict:
     """Run a Python file with workspace confinement.
 
-    Routes to Docker backend if USE_DOCKER=true, else uses subprocess.
+    Routes to Docker when enabled, or when require_docker is true. The subprocess
+    backend is best-effort only and must not run untrusted code.
 
     Args:
         entry: Path to the Python file to run.
@@ -856,7 +877,28 @@ def run_tool(entry, payload: dict, timeout: float = 5.0, cwd: str = None, env_ex
         {"ok": True, "output": ...} on success.
         {"ok": False, "error": "timeout"|"crash"|"invalid_output", "detail": ...} on failure.
     """
+    if require_docker:
+        if not is_docker_available():
+            return {
+                "ok": False,
+                "error": "docker_unavailable",
+                "detail": "Docker isolation is required for this code",
+            }
+        try:
+            _backup_workspace(cwd)
+        except Exception as exc:
+            return {"ok": False, "error": "workspace_backup_failed", "detail": str(exc)}
+        return _run_tool_docker(entry, payload, timeout=timeout, cwd=cwd, env_extra=env_extra)
+
     if is_docker_enabled():
+        if not is_docker_available():
+            result = _run_tool_subprocess(
+                entry, payload, timeout=timeout, cwd=cwd, env_extra=env_extra
+            )
+            result["sandbox_warning"] = (
+                "Docker is unavailable; this tool ran in the best-effort subprocess sandbox."
+            )
+            return result
         try:
             _backup_workspace(cwd)
         except Exception as exc:
@@ -865,12 +907,44 @@ def run_tool(entry, payload: dict, timeout: float = 5.0, cwd: str = None, env_ex
     return _run_tool_subprocess(entry, payload, timeout=timeout, cwd=cwd, env_extra=env_extra)
 
 
-def run_raw(entry, timeout: float = 10.0, cwd=None) -> dict:
+def run_raw(
+    entry,
+    timeout: float = 10.0,
+    cwd=None,
+    *,
+    require_docker: bool = False,
+) -> dict:
     """Run a script with workspace confinement and return stdout/stderr as text.
 
-    Routes to Docker backend if USE_DOCKER=true, else uses subprocess.
+    Routes to Docker when enabled, or when require_docker is true. The subprocess
+    backend is best-effort only and must not run untrusted code.
     """
+    if require_docker:
+        if not is_docker_available():
+            return {
+                "ok": False,
+                "error": "docker_unavailable",
+                "detail": "Docker isolation is required for this code",
+                "exit_code": 1,
+            }
+        try:
+            _backup_workspace(cwd)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": "workspace_backup_failed",
+                "detail": str(exc),
+                "exit_code": 1,
+            }
+        return _run_raw_docker(entry, timeout=timeout, cwd=cwd)
+
     if is_docker_enabled():
+        if not is_docker_available():
+            result = _run_raw_subprocess(entry, timeout=timeout, cwd=cwd)
+            result["sandbox_warning"] = (
+                "Docker is unavailable; this code ran in the best-effort subprocess sandbox."
+            )
+            return result
         try:
             _backup_workspace(cwd)
         except Exception as exc:

@@ -123,6 +123,31 @@ def test_malformed_event_records_are_ignored_without_breaking_later_events(tmp_p
     assert [event["sequence"] for event in detail["events"]] == [2]
 
 
+def test_observer_exposes_only_sanitized_runtime_candidate_metadata(tmp_path, observer):
+    run_dir = _create_run(tmp_path, "runtime-review")
+    record_path = run_dir / "run.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["worker_runtime"] = {
+        "active_sha256": "a" * 64,
+        "candidate_sha256": "b" * 64,
+        "candidate_status": "pending_review",
+        "tests_passed": True,
+        "reason": "API_KEY=example-not-a-real-key",
+        "untrusted": {"secret": "must not be exposed"},
+    }
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    _, detail = _get_json(f"{observer}/api/runs/runtime-review")
+
+    assert detail["run"]["worker_runtime"] == {
+        "active_sha256": "a" * 64,
+        "candidate_sha256": "b" * 64,
+        "candidate_status": "pending_review",
+        "tests_passed": True,
+        "reason": "[REDACTED]",
+    }
+
+
 def test_file_api_reports_added_modified_deleted_and_complete_text_views(tmp_path, observer):
     _create_run(tmp_path, "file-review")
 
