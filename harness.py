@@ -656,7 +656,9 @@ def _run_code(code: str, timeout: float = 10.0) -> dict:
     script = tmp_dir / "snippet.py"
     script.write_text(code, encoding="utf-8")
     try:
-        result = run_raw(str(script), timeout=timeout, cwd=str(WORKSPACE_DIR))
+        result = run_raw(
+            str(script), timeout=timeout, cwd=str(WORKSPACE_DIR), require_docker=True
+        )
         return result
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -736,7 +738,10 @@ def call_tool(name: str, args: dict) -> dict:
             # Update stats but don't mark unhealthy
             _update_stats(registry, name, success=True)
             save_registry(registry)
-            return {"result": output}
+            response = {"result": output}
+            if result.get("sandbox_warning"):
+                response["warning"] = result["sandbox_warning"]
+            return response
         # Validate output against output_schema
         err = _schema_error(output, manifest.get("output_schema", {}))
         if err:
@@ -749,7 +754,10 @@ def call_tool(name: str, args: dict) -> dict:
         # Success
         _update_stats(registry, name, success=True)
         save_registry(registry)
-        return {"result": output}
+        response = {"result": output}
+        if result.get("sandbox_warning"):
+            response["warning"] = result["sandbox_warning"]
+        return response
 
     # Sandbox error — mark version unhealthy and try fallback
     _record_failure(registry, name, active_version)
@@ -820,10 +828,13 @@ def _try_fallback(registry: dict, name: str, args: dict) -> dict:
             # Fallback succeeded — make it active
             entry["active"] = ver
             entry["stats"]["consecutive_failures"] = 0
-            return {
+            fallback = {
                 "result": result["output"],
                 "note": f"Fallback to {name} v{ver} (v{active} was unhealthy)",
             }
+            if result.get("sandbox_warning"):
+                fallback["warning"] = result["sandbox_warning"]
+            return fallback
         # This fallback also failed — mark it unhealthy too
         if ver in versions:
             versions[ver]["healthy"] = False
@@ -933,6 +944,16 @@ _STDLIB_MODULES = set(sys.stdlib_module_names) if hasattr(sys, "stdlib_module_na
 
 _NETWORK_MODULES = {"socket", "ssl", "http", "urllib", "urllib.request", "urllib.parse", "requests", "httplib"}
 _SUBPROCESS_MODULES = {"subprocess", "ctypes"}
+_OS_PROCESS_CALLS = {
+    "system", "popen", "popen2", "popen3", "popen4", "startfile",
+    "execl", "execle", "execlp", "execlpe", "execv", "execve",
+    "execvp", "execvpe", "spawnl", "spawnle", "spawnlp", "spawnlpe",
+    "spawnv", "spawnve", "spawnvp", "spawnvpe",
+}
+
+
+def _is_os_process_call(name: str) -> bool:
+    return name in _OS_PROCESS_CALLS or name.startswith(("exec", "spawn"))
 
 
 def _validate_manifest(manifest: dict, registry: dict) -> dict:
@@ -948,6 +969,16 @@ def _validate_manifest(manifest: dict, registry: dict) -> dict:
         details.append(f"Invalid version: {version}")
     if not isinstance(description, str) or len(description) < 10:
         details.append("Description must be at least 10 characters")
+    if "permissions" not in manifest:
+        manifest["permissions"] = {}
+    permissions = manifest["permissions"]
+    if not isinstance(permissions, dict):
+        details.append("permissions must be an object")
+    elif any(
+        not isinstance(permission, str) or not isinstance(enabled, bool)
+        for permission, enabled in permissions.items()
+    ):
+        details.append("permissions must map string names to boolean values")
     is_workflow = manifest.get("kind") == "workflow"
     for key in ("input_schema", "output_schema"):
         if key not in manifest:
@@ -1000,9 +1031,6 @@ def _validate_manifest(manifest: dict, registry: dict) -> dict:
                     err = _schema_error(ex["output"], manifest.get("output_schema", {}))
                     if err:
                         details.append(f"Example {i} output violates output_schema: {err}")
-
-    if "permissions" not in manifest:
-        manifest["permissions"] = {}
 
     # Version ordering
     if (
@@ -1274,6 +1302,8 @@ def _static_check_ast(code: str, manifest: dict) -> dict:
     import ast
     details = []
     permissions = manifest.get("permissions", {})
+    if not isinstance(permissions, dict):
+        return {"ok": False, "details": ["permissions must be an object"]}
 
     try:
         root = ast.parse(code)
@@ -1311,6 +1341,8 @@ def _static_check_ast(code: str, manifest: dict) -> dict:
     for call_name in calls:
         if call_name == "__import__":
             details.append("Call to __import__ is not allowed")
+        if _is_os_process_call(call_name):
+            details.append(f"OS process call '{call_name}' is not allowed")
 
     return {"ok": len(details) == 0, "details": details}
 
@@ -1322,6 +1354,8 @@ def _static_check(code: str, manifest: dict) -> dict:
 
     details = []
     permissions = manifest.get("permissions", {})
+    if not isinstance(permissions, dict):
+        return {"ok": False, "details": ["permissions must be an object"]}
 
     tree = _TS_PARSER.parse(bytes(code, "utf-8"))
     if tree.root_node.has_error:
@@ -1377,6 +1411,8 @@ def _static_check(code: str, manifest: dict) -> dict:
     for call_name in calls:
         if call_name == "__import__":
             details.append("Call to __import__ is not allowed")
+        if _is_os_process_call(call_name):
+            details.append(f"OS process call '{call_name}' is not allowed")
 
     return {"ok": len(details) == 0, "details": details}
 
@@ -1410,7 +1446,13 @@ def _run_validation_example(script: pathlib.Path, payload: dict) -> dict:
         with tempfile.TemporaryDirectory(prefix="capability-validation-") as temp_dir:
             workspace = pathlib.Path(temp_dir) / "workspace"
             _copy_workspace_for_validation(workspace)
-            return run_tool(str(script), payload, timeout=5.0, cwd=str(workspace))
+            return run_tool(
+                str(script),
+                payload,
+                timeout=5.0,
+                cwd=str(workspace),
+                require_docker=True,
+            )
     except OSError as exc:
         return {
             "ok": False,
@@ -1507,6 +1549,8 @@ def _run_regression_tests(tool_name: str, version: str, code: str, manifest: dic
 def _check_permission_escalation(tool_name: str, new_permissions: dict, registry: dict) -> dict:
     """Stage 5: Permission escalation check. Returns {"ok": bool, "details": [...]}. """
     details = []
+    if not isinstance(new_permissions, dict):
+        return {"ok": False, "details": ["permissions must be an object"]}
     if tool_name not in registry:
         return {"ok": True, "details": ["New tool — no escalation check"]}
 
@@ -1516,6 +1560,8 @@ def _check_permission_escalation(tool_name: str, new_permissions: dict, registry
         return {"ok": True, "details": ["No active version"]}
 
     old_permissions = entry.get("versions", {}).get(active, {}).get("permissions", {})
+    if not isinstance(old_permissions, dict):
+        return {"ok": False, "details": ["Registered permissions must be an object"]}
     escalated = {
         permission
         for permission, value in new_permissions.items()

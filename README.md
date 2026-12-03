@@ -49,7 +49,7 @@ Every submitted tool passes through:
 - Input/output schema validation before and after each call
 - Automatic fallback to healthy older versions on crash
 - Quarantine after 3 consecutive failures (hidden from search)
-- `run_code()` is the always-available sandboxed code tool; rollback is harness-internal
+- `run_code()` is available only when Docker isolation is reachable; rollback is harness-internal
 
 ### Step 4: Four Operations + Workflow Composition
 - **REUSE** — existing tool fits the task
@@ -87,7 +87,10 @@ not executable by the agent.
   valid input/output templates, and an acyclic dependency graph
 - Defense-in-depth: tools never imported into harness process
 - The subprocess fallback is best-effort, not a security boundary; do not use it to
-  run untrusted tools
+  run untrusted tools. Capability validation and `run_code()` require Docker and fail
+  closed if Docker is unavailable. Approved installed capabilities may use the
+  best-effort subprocess backend when Docker is unavailable; the result includes a
+  warning when this fallback is used.
 - User prompts and tool results are sent to the configured model provider; do not
   include API keys or other secrets in tasks or workspace data sent to the model
 - Model-facing built-ins include workspace tools, capability search, sandboxed code,
@@ -108,7 +111,7 @@ flowchart LR
     M --> R[Worker runner]
     R --> B[Selected-input baseline]
     R --> C[Selected-input working copy]
-    W[Image-baked minimal harness] --> C
+    W[Staged active runtime] --> C
     C --> W
     W -->|scoped model and event requests| G[Private relay]
     G --> X[Per-run exchange directory]
@@ -139,10 +142,12 @@ transcripts.
   excluded. Copy size and run-retention limits are enforced. This is not a general
   secret scanner: never select or stage files containing credentials.
 - `isolated_worker/` contains the small standalone harness, its pinned dependencies,
-  and Dockerfile. The image-baked runtime is read-only. `Dockerfile.gateway` provides
-  the private relay image. Both use non-root identities, read-only container roots,
-  dropped capabilities, `no-new-privileges`, resource/PID limits, and no Docker socket.
-- `sandbox.py` starts `/opt/isolated_worker/runtime.py` from the image, mounts only the
+  and Dockerfile. The worker executes the active runtime staged into its per-run
+  project mount; the image copy is not used as the runtime source. `Dockerfile.gateway`
+  provides the private relay image. Both use non-root identities, read-only container
+  roots, dropped capabilities, `no-new-privileges`, resource/PID limits, and no Docker
+  socket.
+- `sandbox.py` starts `/workspace/project/isolated_worker/runtime.py` from the staged
   per-run input tree writable at `/workspace/project`, creates and verifies a
   run-specific internal bridge network, checks relay reachability and blocked public
   egress, and fails closed if Docker or those checks are unavailable.
@@ -157,21 +162,36 @@ transcripts.
   It does not import the master `harness.py`, `agent_loop.py`, capability registry,
   approval pipeline, or sandbox orchestration. Test subprocesses do not receive the
   scoped relay token or provider credentials.
+- A changed runtime is eligible for promotion only after the worker task succeeds, the
+  candidate parses as Python, and the latest `worker_run_tests` event reports success.
+  The observer shows its hashes and eligibility; it never writes to the master. The
+  host requires an exact interactive approval phrase, archives both the previous and
+  candidate source by SHA-256, and supports explicit rollback. Each future run stages
+  the active `isolated_worker/runtime.py` afresh; no candidate is activated automatically.
+  Promotion activates only `runtime.py`; supporting package or image changes stay in
+  the reviewed patch and require separate manual application.
 
 ### Run and review worker tasks
 
 - Harness, worker-runtime, and project-source edit tasks are routed to a disposable
   worker when the request names a code target and an edit, test, or review action. Use
-  `--worker` to explicitly run any task in the minimal harness. By default, the worker
-  receives the task workspace only; select project files explicitly with `--files=`.
-  Ordinary workspace tasks continue through the existing master-agent path.
+  `--worker` to explicitly run any task in the minimal harness. `main.py` stages safe,
+  existing project paths named in the task; worker-runtime tasks also include the
+  runtime's focused test. Use `--files=` to override automatic selection. Ordinary
+  workspace tasks continue through the existing master-agent path.
 - If a worker attempt fails, the trusted master retries the task with a restricted
   tool allowlist: workspace listing/writing and capability search only, plus
   `run_code` when Docker is both enabled and reachable. It does not expose capability
   submission or installed capability execution in this fallback. The master tools
   cannot edit the live harness; when Docker is unavailable, no Python code is run.
-- Build the pinned local images from the project root, and rebuild the worker image
-  whenever files under `isolated_worker/` change:
+- Model requests have finite timeouts, and both agent loops stop at a 50-step limit.
+  The master also enforces a 15-minute run budget; isolated worker runs have a
+  15-minute host-side deadline. Failures are reported and worker failures activate
+  the restricted master fallback.
+- Build the pinned local images from the project root. Rebuild the worker image when its
+  Dockerfile or requirements change, and rebuild the gateway image when
+  `worker_gateway.py` or `Dockerfile.gateway` changes. Runtime source is mounted fresh
+  for each run:
 
   ```powershell
   docker build -f isolated_worker/Dockerfile -t self-evolving-agent-worker:0.1.0 .
@@ -185,6 +205,9 @@ transcripts.
   python main.py --worker --files=agent_loop.py,protocol.py,tests/test_review_fixes.py "Update the agent harness to ..."
   python main.py --worker-files=isolated_worker/runtime.py "Review the worker runtime design"
   python main.py --observer
+  python main.py worker_runtime
+  python main.py promote_worker_runtime RUN_ID
+  python main.py rollback_worker_runtime SHA256
   ```
 
   The comma-separated paths are relative to the project root and are copied only into
@@ -198,12 +221,14 @@ transcripts.
   `.agent_worker_runs/<run-id>/`; the CLI prints its status and patch path.
 - The observer binds only to `127.0.0.1:8766`. It shows finished runs, persisted
   events, changed-file status, baseline/current text, full text diffs, and the
-  host-generated patch. Open the local URL printed by the server and refresh the
+  host-generated patch, plus runtime candidate/test status and hashes. Open the local URL printed by the server and refresh the
   run list after a task finishes; there is no live streaming. UTF-8 file views are
   bounded to 2 MiB per file and 12 MiB per diff; binary files are identified but
   not rendered as text, and patch downloads are capped at 20 MiB.
 - The patch is for manual review and application. Neither the CLI nor observer
-  applies it or promotes capabilities automatically. If Docker, the private relay,
+  applies it automatically. Runtime candidates require separate explicit promotion;
+  approved releases can be listed with `worker_runtime` and restored with
+  `rollback_worker_runtime <sha256>`. If Docker, the private relay,
   or network isolation checks fail, the worker does not fall back to local execution.
   The separate master fallback remains workspace-scoped and does not execute worker
   code or grant it access to the master repository.
@@ -212,8 +237,9 @@ transcripts.
 
 1. The master keeps ordinary workspace tasks on its existing agent path and routes
    detected harness/tool-evolution tasks to the minimal worker; `--worker` forces
-   that route when automatic detection is not appropriate. By default, no master
-   source files are staged; use `--files=path1,path2` to explicitly include files.
+   that route when automatic detection is not appropriate. Safe existing paths named
+   in the task are staged automatically; use `--files=path1,path2` to explicitly
+   choose the files instead.
    If the worker cannot run, the master may retry with its restricted workspace-only
    tools; harness changes still require a successful isolated worker and manual patch
    review.
@@ -223,9 +249,12 @@ transcripts.
    failures, and reruns checks before reporting completion.
 3. After the worker exits, the host records the result and calculates the authoritative
    baseline-to-worker diff and patch.
-4. Run `python main.py --observer` to view the persisted timeline and changed-file
-   views. The user reviews the patch and decides whether to apply it outside the
-   worker; no automatic promotion occurs.
+4. Run `python main.py --observer` to view the persisted timeline, changed-file
+   views, and runtime candidate status. Review the patch. Apply ordinary project
+   patches manually; for a tested reusable runtime upgrade, use
+   `python main.py promote_worker_runtime <run-id>` and confirm the displayed exact
+   phrase. Use `worker_runtime` to list active/archived versions and
+   `rollback_worker_runtime <sha256>` to restore one.
 
 Automatic task routing is intentionally conservative and keyword-based; use
 `--worker` for an explicit handoff. Docker networking and host reachability vary by

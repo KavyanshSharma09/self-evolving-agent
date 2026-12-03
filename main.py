@@ -8,6 +8,9 @@ Usage:
     python main.py --worker --files=a.py,b.py "..."  # Stage selected source files
     python main.py --worker-files=a.py "..."  # Select files and force worker routing
     python main.py --observer       # Start the local run observer
+    python main.py worker_runtime   # Show active worker runtime and releases
+    python main.py promote_worker_runtime RUN_ID
+    python main.py rollback_worker_runtime SHA256
 """
 
 import json
@@ -32,10 +35,21 @@ from worker_gateway import worker_mode
 
 _WORKER_TARGET = re.compile(
     r"\b(?:agent\s+harness|harness(?:\.py)?|agent[_ -]loop(?:\.py)?|"
-    r"protocol\.py|sandbox\.py|worker[_ -](?:runtime|runner|gateway)(?:\.py)?|"
+    r"protocol\.py|sandbox\.py|worker(?:[_ -](?:runtime|runner|gateway|search|harness))?(?:\.py)?|"
     r"observer(?:_server\.py)?|Dockerfile\.(?:worker|gateway)|"
     r"capability\s+registry|main\.py|codebase|repository|repo|"
     r"source\s+code|project\s+(?:source|code|files))\b",
+    re.IGNORECASE,
+)
+_SOURCE_PATH = re.compile(
+    r"(?<![A-Za-z0-9_.\\/:~-])"
+    r"(?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]+"
+    r"\.(?:py|toml|cfg|ini|json|ya?ml|md|txt)"
+    r"(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+_WORKER_RUNTIME_TASK = re.compile(
+    r"\b(?:isolated[_ -]worker|worker[_ -](?:runtime|harness))\b",
     re.IGNORECASE,
 )
 _WORKER_ACTION = re.compile(
@@ -60,7 +74,11 @@ def _print_banner() -> None:
     print(f" Tools   : {len(tools)} learned tool(s)")
     print(f" Workspace: {WORKSPACE_DIR.resolve()}")
     print("=" * 60)
-    print("Commands: 'tools' | 'workspace' | 'review_tools' | 'reset_tools' | 'worker <task>' | 'observer' | 'exit' / 'quit'")
+    print(
+        "Commands: 'tools' | 'workspace' | 'review_tools' | 'reset_tools' | "
+        "'worker <task>' | 'worker_runtime' | 'promote_worker_runtime <run-id>' | "
+        "'rollback_worker_runtime <sha256>' | 'observer' | 'exit' / 'quit'"
+    )
     print()
 
 
@@ -131,6 +149,66 @@ def _cmd_review_tools() -> None:
         print(f"Review result: {result}\n")
 
 
+def _cmd_worker_runtime() -> None:
+    result = worker_runner.list_worker_runtime_releases()
+    if result.get("ok") is not True:
+        print(f"Worker runtime status unavailable: {result.get('detail', 'unknown error')}")
+        return
+    print(f"Active worker runtime SHA-256: {result['active_sha256']}")
+    releases = result["releases"]
+    if not releases:
+        print("No approved runtime releases have been archived.")
+        return
+    print("Archived releases (use the full SHA-256 for rollback):")
+    for release in releases:
+        active = " (active)" if release["active"] else ""
+        print(f"  {release['sha256']}{active}")
+        if release.get("created_at"):
+            print(f"    Created: {_safe_review_text(release['created_at'])}")
+
+
+def _cmd_promote_worker_runtime(run_id: str) -> None:
+    candidate = worker_runner.inspect_worker_runtime_candidate(run_id)
+    if candidate.get("ok") is not True:
+        detail = candidate.get("detail", candidate.get("error", "unknown error"))
+        print(f"Runtime candidate is unavailable: {_safe_review_text(detail)}")
+        return
+    runtime = candidate["worker_runtime"]
+    print(f"Run: {_safe_review_text(run_id)}")
+    print(f"Current runtime SHA-256: {runtime['active_sha256']}")
+    print(f"Candidate SHA-256: {runtime['candidate_sha256']}")
+    print(f"Worker tests passed: {runtime['tests_passed']}")
+    print(f"Review the run patch in the observer: {_safe_review_text(candidate['patch_path'])}")
+    approval = f"promote worker runtime {run_id}"
+    confirmation = input(
+        f"After reviewing the patch, type '{approval}' to activate this runtime: "
+    ).strip()
+    result = worker_runner.promote_worker_runtime(run_id, confirmation)
+    if result.get("ok") is True:
+        print(f"Runtime promoted. Active SHA-256: {result['active_sha256']}")
+    else:
+        print(f"Runtime was not promoted: {_safe_review_text(result.get('detail', result.get('error', 'unknown error')))}")
+
+
+def _cmd_rollback_worker_runtime(version_sha256: str) -> None:
+    versions = worker_runner.list_worker_runtime_releases()
+    if versions.get("ok") is not True:
+        print(f"Worker runtime releases unavailable: {_safe_review_text(versions.get('detail', 'unknown error'))}")
+        return
+    if not any(item["sha256"] == version_sha256 for item in versions["releases"]):
+        print("That SHA-256 is not an available archived runtime release.")
+        return
+    approval = f"rollback worker runtime {version_sha256}"
+    confirmation = input(
+        f"Type '{approval}' to activate this archived runtime: "
+    ).strip()
+    result = worker_runner.rollback_worker_runtime(version_sha256, confirmation)
+    if result.get("ok") is True:
+        print(f"Runtime rolled back. Active SHA-256: {result['active_sha256']}")
+    else:
+        print(f"Runtime rollback failed: {_safe_review_text(result.get('detail', result.get('error', 'unknown error')))}")
+
+
 def _safe_review_text(value) -> str:
     """Escape terminal controls and Unicode formatting characters in untrusted text."""
     safe = []
@@ -169,12 +247,39 @@ def _run_master_fallback(task: str) -> None:
     print("\nMASTER FALLBACK FINAL:", result)
 
 
+def _infer_worker_source_paths(task: str) -> list[str]:
+    """Stage only existing, safe project files named in a worker task."""
+    selected = []
+    seen = set()
+    candidates = [match.group(0) for match in _SOURCE_PATH.finditer(task)]
+    if _WORKER_RUNTIME_TASK.search(task):
+        candidates.extend(
+            [
+                worker_runner.WORKER_RUNTIME_PATH,
+                "tests/test_worker_runtime.py",
+            ]
+        )
+    for candidate in candidates:
+        try:
+            _, normalized = worker_runner._validate_source_file(
+                worker_runner.PROJECT_ROOT, candidate
+            )
+        except ValueError:
+            continue
+        if normalized not in seen:
+            selected.append(normalized)
+            seen.add(normalized)
+    return selected
+
+
 def _run_worker_task(task: str, source_paths: list[str] | None = None) -> None:
     if worker_mode():
         print("Executing the task in the current isolated worker copy.")
         result = run_agent(task)
         print("\nFINAL:", result)
         return
+    if not source_paths:
+        source_paths = _infer_worker_source_paths(task)
     print("Running this harness-evolution task in an isolated worker copy.")
     if source_paths:
         print("Selected source files: " + ", ".join(_safe_review_text(path) for path in source_paths))
@@ -200,6 +305,19 @@ def _run_worker_task(task: str, source_paths: list[str] | None = None) -> None:
     run_id = result.get("run_id")
     if isinstance(run_id, str):
         print(f"Run ID: {_safe_review_text(run_id)}")
+    runtime = result.get("worker_runtime")
+    if isinstance(runtime, dict):
+        candidate_status = runtime.get("candidate_status")
+        if candidate_status == "pending_review":
+            print(
+                "A tested worker runtime candidate is awaiting manual review; "
+                f"it is not active. Use: python main.py promote_worker_runtime {run_id}"
+            )
+        elif runtime.get("candidate_sha256"):
+            print(
+                "A worker runtime change was not eligible for promotion: "
+                f"{_safe_review_text(runtime.get('reason', 'tests or task did not pass'))}"
+            )
     error = result.get("error")
     if isinstance(error, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", error):
         print(f"Worker error: {error}")
@@ -231,7 +349,11 @@ def _run_task(
 ) -> None:
     print(f"Running agent on: {task}\n")
     if worker_mode():
-        result = run_agent(task)
+        try:
+            result = run_agent(task)
+        except Exception as exc:
+            print(f"Agent stopped ({type(exc).__name__}).")
+            return
         print("\nFINAL:", result)
         return
     if force_worker or _should_route_to_worker(task):
@@ -254,6 +376,24 @@ def main(argv: list[str] | None = None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
     if args == ["review_tools"]:
         _cmd_review_tools()
+        return
+    if args and args[0] == "worker_runtime":
+        if len(args) == 1:
+            _cmd_worker_runtime()
+        else:
+            print("Usage: python main.py worker_runtime")
+        return
+    if args and args[0] == "promote_worker_runtime":
+        if len(args) == 2:
+            _cmd_promote_worker_runtime(args[1])
+        else:
+            print("Usage: python main.py promote_worker_runtime RUN_ID")
+        return
+    if args and args[0] == "rollback_worker_runtime":
+        if len(args) == 2:
+            _cmd_rollback_worker_runtime(args[1])
+        else:
+            print("Usage: python main.py rollback_worker_runtime SHA256")
         return
 
     if args == ["--observer"] or args == ["observer"]:
@@ -314,6 +454,15 @@ def main(argv: list[str] | None = None) -> None:
         elif cmd == "review_tools":
             _cmd_review_tools()
             continue
+        elif cmd == "worker_runtime":
+            _cmd_worker_runtime()
+            continue
+        elif cmd == "promote_worker_runtime":
+            print("Usage: promote_worker_runtime <run-id>")
+            continue
+        elif cmd == "rollback_worker_runtime":
+            print("Usage: rollback_worker_runtime <sha256>")
+            continue
         elif cmd == "reset_tools":
             _cmd_reset_tools()
             continue
@@ -330,6 +479,14 @@ def main(argv: list[str] | None = None) -> None:
                 _run_worker_task(worker_task, source_paths=source_paths)
             else:
                 print("Provide a task after worker and optional --files=path1,path2.")
+            continue
+        elif cmd.startswith("promote_worker_runtime "):
+            command = cmd.split(maxsplit=1)
+            _cmd_promote_worker_runtime(command[1])
+            continue
+        elif cmd.startswith("rollback_worker_runtime "):
+            command = cmd.split(maxsplit=1)
+            _cmd_rollback_worker_runtime(command[1])
             continue
 
         _run_task(task)
