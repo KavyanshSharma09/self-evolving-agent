@@ -162,6 +162,15 @@ transcripts.
   It does not import the master `harness.py`, `agent_loop.py`, capability registry,
   approval pipeline, or sandbox orchestration. Test subprocesses do not receive the
   scoped relay token or provider credentials.
+- Before taking action, the worker must submit a bounded structured plan. The host
+  validates that plan, independently replays its declared `tests/` paths in a
+  separate networkless, read-only Docker container, and persists per-check results.
+  Literal workspace-output checks can also be validated on the host. Docker replay
+  failures are reported as unverified, not mistaken for task-code failures.
+- Worker changes under `workspace/` are copied back only after host validation passes.
+  The host checks all affected paths against the staged baseline before writing any
+  output; a concurrent workspace edit blocks the sync. Project-source edits remain
+  in the run patch for manual review.
 - A changed runtime is eligible for promotion only after the worker task succeeds, the
   candidate parses as Python, and the latest `worker_run_tests` event reports success.
   The observer shows its hashes and eligibility; it never writes to the master. The
@@ -179,11 +188,13 @@ transcripts.
   existing project paths named in the task; worker-runtime tasks also include the
   runtime's focused test. Use `--files=` to override automatic selection. Ordinary
   workspace tasks continue through the existing master-agent path.
-- If a worker attempt fails, the trusted master retries the task with a restricted
-  tool allowlist: workspace listing/writing and capability search only, plus
-  `run_code` when Docker is both enabled and reachable. It does not expose capability
-  submission or installed capability execution in this fallback. The master tools
-  cannot edit the live harness; when Docker is unavailable, no Python code is run.
+- A failed worker may receive one fresh attempt from the active last-known-good
+  runtime after classified task/test failures. Docker, network, authorization,
+  path-policy, and cleanup failures are not retried. If the worker still fails, the
+  trusted master may use a restricted tool allowlist: workspace listing/writing and
+  capability search only, plus `run_code` when Docker is both enabled and reachable.
+  This fallback does not expose capability submission or installed capability
+  execution and cannot edit the live harness.
 - Model requests have finite timeouts, and both agent loops stop at a 50-step limit.
   The master also enforces a 15-minute run budget; isolated worker runs have a
   15-minute host-side deadline. Failures are reported and worker failures activate
@@ -220,8 +231,10 @@ transcripts.
   `observer` to open the review page. A completed or failed run is retained under
   `.agent_worker_runs/<run-id>/`; the CLI prints its status and patch path.
 - The observer binds only to `127.0.0.1:8766`. It shows finished runs, persisted
-  events, changed-file status, baseline/current text, full text diffs, and the
-  host-generated patch, plus runtime candidate/test status and hashes. Open the local URL printed by the server and refresh the
+  events, the structured task plan and host validation, retry/workspace-sync status,
+  changed-file status, baseline/current text, full text diffs, and the host-generated
+  patch, plus runtime candidate/test status, benchmark score, and parent/candidate
+  hashes. Open the local URL printed by the server and refresh the
   run list after a task finishes; there is no live streaming. UTF-8 file views are
   bounded to 2 MiB per file and 12 MiB per diff; binary files are identified but
   not rendered as text, and patch downloads are capped at 20 MiB.
@@ -232,6 +245,17 @@ transcripts.
   or network isolation checks fail, the worker does not fall back to local execution.
   The separate master fallback remains workspace-scoped and does not execute worker
   code or grant it access to the master repository.
+- A changed worker runtime is replayed against the trusted
+  `tests/test_worker_runtime.py` suite for both the parent and candidate in separate,
+  networkless Docker test containers. The host snapshots the suite outside the worker's
+  writable tree. The score is passed tests divided by passed plus failed tests
+  (skips are excluded); promotion requires every candidate test to pass and a score
+  no lower than its parent. Docker unavailability blocks promotion rather than
+  falling back to an unisolated test run. Candidate hashes, benchmark results, and
+  parent links are kept in the bounded `.agent_worker_runs/runtime_lineage.jsonl`
+  ledger and shown by `worker_runtime`. This is a runtime contract/regression check,
+  not a benchmark of general coding-task success or a reproduction of DGM's research
+  evaluation.
 
 ### Intended workflow
 
@@ -308,8 +332,20 @@ Keep `.env` out of version control and never place provider keys in worker copie
 task/workspace content.
 
 ### Running the Agent
+For the managed Docker setup (recommended when Docker Desktop is available), start
+the trusted supervisor. It builds the app, worker, and gateway images and launches
+the app with a read-only source tree:
+
 ```bash
-# Run the interactive agent
+python main.py --managed
+```
+
+Pass remaining arguments after `--managed` to the app container, or use the
+interactive prompt. To launch the app directly on the host instead, use `python
+main.py`; worker tasks still require the configured Docker images and daemon.
+
+```bash
+# Run directly on the host
 python main.py
 
 # Run with a specific task
@@ -383,8 +419,8 @@ self-evolving-agent/
 └── .gitignore
 ```
 
-The worker path requires the two local image tags shown above and a reachable Docker
-daemon. The observer can run without Docker and reads only persisted finished-run
+The managed launch builds the three pinned local images and requires a reachable
+Docker daemon. The observer can run without Docker and reads only persisted finished-run
 data. Run patches remain review artifacts; there is no automatic patch application.
 
 ## Tool Format

@@ -156,15 +156,47 @@ def _cmd_worker_runtime() -> None:
         return
     print(f"Active worker runtime SHA-256: {result['active_sha256']}")
     releases = result["releases"]
-    if not releases:
+    if releases:
+        print("Archived releases (use the full SHA-256 for rollback):")
+        for release in releases:
+            active = " (active)" if release["active"] else ""
+            print(f"  {release['sha256']}{active}")
+            if release.get("created_at"):
+                print(f"    Created: {_safe_review_text(release['created_at'])}")
+            if release.get("parent_sha256"):
+                print(f"    Parent: {release['parent_sha256']}")
+            if release.get("source_run_id"):
+                print(f"    Source run: {_safe_review_text(release['source_run_id'])}")
+            benchmark = release.get("benchmark")
+            if isinstance(benchmark, dict):
+                print(
+                    "    Contract benchmark: "
+                    f"{benchmark['candidate_score']:.0%} "
+                    f"(change {benchmark['score_delta']:+.0%})"
+                )
+    else:
         print("No approved runtime releases have been archived.")
-        return
-    print("Archived releases (use the full SHA-256 for rollback):")
-    for release in releases:
-        active = " (active)" if release["active"] else ""
-        print(f"  {release['sha256']}{active}")
-        if release.get("created_at"):
-            print(f"    Created: {_safe_review_text(release['created_at'])}")
+
+    lineage = worker_runner.list_worker_runtime_lineage(limit=10)
+    if lineage.get("ok") is not True:
+        print(f"Candidate lineage unavailable: {_safe_review_text(lineage.get('detail', 'unknown error'))}")
+    elif lineage["entries"]:
+        print("Recent runtime candidate lineage:")
+        for entry in reversed(lineage["entries"]):
+            benchmark = entry["benchmark"]
+            baseline_score = benchmark.get("baseline", {}).get("score")
+            candidate_score = benchmark.get("candidate", {}).get("score")
+            scores = (
+                f"{baseline_score:.0%} -> {candidate_score:.0%}"
+                if isinstance(baseline_score, (int, float))
+                and isinstance(candidate_score, (int, float))
+                else benchmark.get("status", "unscored")
+            )
+            print(
+                f"  {entry['run_id']}: {entry['candidate_status']} "
+                f"({scores}); {entry['parent_sha256'][:12]} -> "
+                f"{entry['candidate_sha256'][:12]}"
+            )
 
 
 def _cmd_promote_worker_runtime(run_id: str) -> None:
@@ -178,6 +210,13 @@ def _cmd_promote_worker_runtime(run_id: str) -> None:
     print(f"Current runtime SHA-256: {runtime['active_sha256']}")
     print(f"Candidate SHA-256: {runtime['candidate_sha256']}")
     print(f"Worker tests passed: {runtime['tests_passed']}")
+    print(f"Parent runtime SHA-256: {runtime['parent_sha256']}")
+    benchmark = runtime["benchmark"]
+    print(
+        "Trusted contract benchmark: "
+        f"{benchmark['candidate']['score']:.0%} "
+        f"(change {benchmark['score_delta']:+.0%})"
+    )
     print(f"Review the run patch in the observer: {_safe_review_text(candidate['patch_path'])}")
     approval = f"promote worker runtime {run_id}"
     confirmation = input(
@@ -305,6 +344,9 @@ def _run_worker_task(task: str, source_paths: list[str] | None = None) -> None:
     run_id = result.get("run_id")
     if isinstance(run_id, str):
         print(f"Run ID: {_safe_review_text(run_id)}")
+    lineage_error = result.get("runtime_lineage_error")
+    if isinstance(lineage_error, str):
+        print(f"Runtime lineage warning: {_safe_review_text(lineage_error)}")
     runtime = result.get("worker_runtime")
     if isinstance(runtime, dict):
         candidate_status = runtime.get("candidate_status")
