@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 RELAY_PORT = 8765
 MAX_MODEL_REQUEST_BYTES = 256 * 1024
 MAX_MODEL_RESPONSE_BYTES = 128 * 1024
-MAX_EVENT_REQUEST_BYTES = 8192
+MAX_EVENT_REQUEST_BYTES = 20 * 1024
 MAX_RELAY_EVENTS = 1000
 MAX_EVENT_QUEUE_BYTES = 1024 * 1024
 MAX_PERSISTED_EVENTS = 2000
@@ -32,7 +32,7 @@ _EVENT_FILE_RE = re.compile(r"^\d{6}-[0-9a-f]{32}\.json$")
 _TOOL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 _EVENT_TYPES = {
     "run_started", "progress", "tool_started", "tool_finished",
-    "validation", "task_finished", "error",
+    "validation", "task_finished", "task_plan", "error",
 }
 _EVENT_STATUSES = {
     "running", "success", "failure", "pending_review", "completed",
@@ -102,7 +102,7 @@ def _validate_model_payload(payload: dict, run_id: str) -> dict:
 
 def _validate_event_payload(payload: dict, run_id: str) -> dict:
     if not isinstance(payload, dict) or set(payload) - {
-        "run_id", "type", "summary", "tool", "status",
+        "run_id", "type", "summary", "tool", "status", "plan",
     }:
         raise GatewayError("Invalid event fields")
     if payload.get("run_id") != run_id:
@@ -131,6 +131,15 @@ def _validate_event_payload(payload: dict, run_id: str) -> dict:
         if not isinstance(status, str) or status not in _EVENT_STATUSES:
             raise GatewayError("Invalid event status")
         event["status"] = status
+    if event_type == "task_plan":
+        from isolated_worker.contracts import validate_task_plan
+
+        try:
+            event["plan"] = validate_task_plan(payload.get("plan"))
+        except ValueError as exc:
+            raise GatewayError("Invalid task plan") from exc
+    elif "plan" in payload:
+        raise GatewayError("Plans are only allowed on task_plan events")
     return event
 
 
@@ -160,6 +169,16 @@ def _redact_text(text: str) -> str:
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub("[REDACTED]", text)
     return text
+
+
+def _redact_json_strings(value):
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, list):
+        return [_redact_json_strings(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_json_strings(item) for key, item in value.items()}
+    return value
 
 
 def emit_worker_event(event_type: str, summary: str, tool: str | None = None, status: str | None = None) -> None:
@@ -569,6 +588,8 @@ class HostBroker:
                 safe_event["tool"] = event["tool"]
             if "status" in event:
                 safe_event["status"] = event["status"]
+            if "plan" in event:
+                safe_event["plan"] = _redact_json_strings(event["plan"])
             encoded = (json.dumps(safe_event, ensure_ascii=False) + "\n").encode("utf-8")
             try:
                 if self.events_path.stat().st_size + len(encoded) > MAX_EVENT_LOG_BYTES:

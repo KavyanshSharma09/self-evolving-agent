@@ -112,6 +112,7 @@ def _safe_worker_runtime(value):
         return None
     active_hash = value.get("active_sha256")
     candidate_hash = value.get("candidate_sha256")
+    parent_hash = value.get("parent_sha256")
     candidate_status = value.get("candidate_status")
     tests_passed = value.get("tests_passed")
     if active_hash is not None and (
@@ -123,6 +124,11 @@ def _safe_worker_runtime(value):
         or not _RUNTIME_HASH_RE.fullmatch(candidate_hash)
     ):
         candidate_hash = None
+    if parent_hash is not None and (
+        not isinstance(parent_hash, str)
+        or not _RUNTIME_HASH_RE.fullmatch(parent_hash)
+    ):
+        parent_hash = None
     if candidate_status not in (
         "unchanged", "pending_review", "not_promotable", "promoted"
     ):
@@ -135,6 +141,47 @@ def _safe_worker_runtime(value):
         "candidate_status": candidate_status,
         "tests_passed": tests_passed,
     }
+    if parent_hash is not None:
+        safe["parent_sha256"] = parent_hash
+    benchmark = value.get("benchmark")
+    if (
+        isinstance(benchmark, dict)
+        and benchmark.get("profile") == "worker-runtime-contract-v1"
+        and benchmark.get("status") in (
+            "passed", "improved", "regression", "failed", "unavailable", "invalid",
+        )
+        and isinstance(benchmark.get("suite_sha256"), str)
+        and _RUNTIME_HASH_RE.fullmatch(benchmark["suite_sha256"])
+    ):
+        safe_benchmark = {
+            "profile": "worker-runtime-contract-v1",
+            "status": benchmark["status"],
+            "suite_sha256": benchmark["suite_sha256"],
+        }
+        for label in ("baseline", "candidate"):
+            result = benchmark.get(label)
+            runtime_hash = result.get("runtime_sha256") if isinstance(result, dict) else None
+            score = result.get("score") if isinstance(result, dict) else None
+            if (
+                isinstance(runtime_hash, str)
+                and _RUNTIME_HASH_RE.fullmatch(runtime_hash)
+            ):
+                safe_benchmark[label] = {
+                    "runtime_sha256": runtime_hash,
+                    "score": score
+                    if isinstance(score, (int, float))
+                    and not isinstance(score, bool)
+                    and 0 <= score <= 1
+                    else None,
+                }
+        delta = benchmark.get("score_delta")
+        if (
+            isinstance(delta, (int, float))
+            and not isinstance(delta, bool)
+            and -1 <= delta <= 1
+        ):
+            safe_benchmark["score_delta"] = delta
+        safe["benchmark"] = safe_benchmark
     promoted_at = _safe_timestamp(value.get("promoted_at"))
     if promoted_at:
         safe["promoted_at"] = promoted_at
