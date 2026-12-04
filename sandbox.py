@@ -848,6 +848,70 @@ def run_worker_container(
             remove_worker_network(run_id)
 
 
+def run_worker_tests(
+    work_dir: str,
+    test_paths: list[str],
+    timeout: float = 120,
+) -> dict:
+    """Replay selected worker tests in a separate networkless, read-only container."""
+    if (
+        not isinstance(test_paths, list)
+        or not 1 <= len(test_paths) <= 8
+        or any(
+            not isinstance(path, str)
+            or not path.startswith("tests/")
+            or "\0" in path
+            or pathlib.PurePosixPath(path).is_absolute()
+            or ".." in pathlib.PurePosixPath(path).parts
+            for path in test_paths
+        )
+    ):
+        return {"ok": False, "error": "invalid_test_paths", "detail": "Tests must be selected under tests/"}
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not 1 <= timeout <= 180
+    ):
+        return {"ok": False, "error": "invalid_timeout", "detail": "Test timeout is outside the allowed limit"}
+    root = pathlib.Path(work_dir)
+    if root.is_symlink() or not root.is_dir():
+        return {"ok": False, "error": "invalid_worker_copy", "detail": "Worker copy directory is unavailable"}
+    root = root.resolve(strict=True)
+    for path in test_paths:
+        candidate = root.joinpath(*path.split("/"))
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                return {"ok": False, "error": "invalid_test_paths", "detail": "A selected test file is unavailable"}
+            candidate.resolve(strict=True).relative_to(root)
+        except (OSError, ValueError):
+            return {"ok": False, "error": "invalid_test_paths", "detail": "A selected test file is unsafe"}
+    docker_bin = shutil.which("docker")
+    if not docker_bin or not is_docker_available():
+        return {"ok": False, "error": "docker_unavailable", "detail": "Docker CLI or daemon is not reachable"}
+    command = [
+        docker_bin, "run", "--rm", "--init",
+        "--network", "none",
+        "--memory", "256m", "--cpus", "0.5", "--pids-limit", "64",
+        "--user", "65534:65534", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges:true", "--read-only",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m",
+        "-v", f"{root}:/workspace/project:ro",
+        "-w", "/workspace/project",
+        "-e", "PYTHONDONTWRITEBYTECODE=1",
+        "-e", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
+        WORKER_IMAGE, "python", "-I", "-m", "pytest", "-q",
+        "-p", "no:cacheprovider", "--", *test_paths,
+    ]
+    result = _capture_process(command, timeout=float(timeout) + 10)
+    return {
+        "ok": result.get("ok") is True,
+        "error": result.get("error"),
+        "detail": result.get("detail", "")[-1000:],
+        "exit_code": result.get("exit_code"),
+        "output": result.get("stdout", "")[-4000:],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Public Entrypoints (router)
 # ---------------------------------------------------------------------------
