@@ -129,10 +129,20 @@ def test_observer_exposes_only_sanitized_runtime_candidate_metadata(tmp_path, ob
     record = json.loads(record_path.read_text(encoding="utf-8"))
     record["worker_runtime"] = {
         "active_sha256": "a" * 64,
+        "parent_sha256": "a" * 64,
         "candidate_sha256": "b" * 64,
         "candidate_status": "pending_review",
         "tests_passed": True,
         "reason": "API_KEY=example-not-a-real-key",
+        "benchmark": {
+            "profile": "worker-runtime-contract-v1",
+            "suite_sha256": "c" * 64,
+            "status": "passed",
+            "baseline": {"runtime_sha256": "a" * 64, "score": 0.9},
+            "candidate": {"runtime_sha256": "b" * 64, "score": 1.0},
+            "score_delta": 0.1,
+            "untrusted": "must not be exposed",
+        },
         "untrusted": {"secret": "must not be exposed"},
     }
     record_path.write_text(json.dumps(record), encoding="utf-8")
@@ -141,10 +151,19 @@ def test_observer_exposes_only_sanitized_runtime_candidate_metadata(tmp_path, ob
 
     assert detail["run"]["worker_runtime"] == {
         "active_sha256": "a" * 64,
+        "parent_sha256": "a" * 64,
         "candidate_sha256": "b" * 64,
         "candidate_status": "pending_review",
         "tests_passed": True,
         "reason": "[REDACTED]",
+        "benchmark": {
+            "profile": "worker-runtime-contract-v1",
+            "status": "passed",
+            "suite_sha256": "c" * 64,
+            "baseline": {"runtime_sha256": "a" * 64, "score": 0.9},
+            "candidate": {"runtime_sha256": "b" * 64, "score": 1.0},
+            "score_delta": 0.1,
+        },
     }
 
 

@@ -333,11 +333,144 @@ def _create_runtime_candidate(tmp_path, monkeypatch, test_status="success"):
     record = json.loads((run["run_dir"] / "run.json").read_text(encoding="utf-8"))
     record["status"] = "completed"
     record["error"] = None
+    parent_hash = worker_runner._sha256(
+        (run["baseline_dir"] / worker_runner.WORKER_RUNTIME_PATH).read_bytes()
+    )
+    candidate_hash = worker_runner._sha256(
+        (run["worker_dir"] / worker_runner.WORKER_RUNTIME_PATH).read_bytes()
+    )
+    benchmark = {
+        "profile": worker_runner.RUNTIME_BENCHMARK_PROFILE,
+        "suite_sha256": record["runtime_benchmark_suite_sha256"],
+        "status": "passed",
+        "baseline": {
+            "runtime_sha256": parent_hash,
+            "score": 1.0,
+            "ok": True,
+        },
+        "candidate": {
+            "runtime_sha256": candidate_hash,
+            "score": 1.0,
+            "ok": True,
+        },
+        "score_delta": 0.0,
+    }
     record["worker_runtime"] = worker_runner._worker_runtime_candidate(
-        run["run_dir"], run["baseline_dir"], run["worker_dir"], task_succeeded=True
+        run["run_dir"],
+        run["baseline_dir"],
+        run["worker_dir"],
+        task_succeeded=True,
+        benchmark=benchmark,
     )
     worker_runner._write_record(run["run_dir"], record)
     return project, runs, run, runtime_file
+
+
+def test_pytest_score_counts_failures_and_excludes_skips():
+    score = worker_runner._pytest_score({
+        "ok": False,
+        "output": "3 passed, 1 failed, 2 skipped",
+    })
+
+    assert score == {
+        "passed": 3,
+        "failed": 1,
+        "skipped": 2,
+        "score": 0.75,
+        "ok": False,
+    }
+
+
+def test_runtime_candidate_rejects_benchmark_regressions(tmp_path, monkeypatch):
+    _project, _runs, run, _active_runtime = _create_runtime_candidate(
+        tmp_path, monkeypatch
+    )
+    baseline_hash = worker_runner._sha256(
+        (run["baseline_dir"] / worker_runner.WORKER_RUNTIME_PATH).read_bytes()
+    )
+    candidate_hash = worker_runner._sha256(
+        (run["worker_dir"] / worker_runner.WORKER_RUNTIME_PATH).read_bytes()
+    )
+    benchmark = {
+        "profile": worker_runner.RUNTIME_BENCHMARK_PROFILE,
+        "suite_sha256": "a" * 64,
+        "status": "regression",
+        "baseline": {"runtime_sha256": baseline_hash, "score": 1.0, "ok": True},
+        "candidate": {"runtime_sha256": candidate_hash, "score": 0.5, "ok": False},
+        "score_delta": -0.5,
+    }
+
+    runtime = worker_runner._worker_runtime_candidate(
+        run["run_dir"],
+        run["baseline_dir"],
+        run["worker_dir"],
+        task_succeeded=True,
+        benchmark=benchmark,
+    )
+
+    assert runtime["candidate_status"] == "not_promotable"
+    assert "benchmark" in runtime["reason"].lower()
+
+
+def test_runtime_benchmark_reports_docker_unavailable(tmp_path, monkeypatch):
+    _project, _runs, run, _active_runtime = _create_runtime_candidate(
+        tmp_path, monkeypatch
+    )
+    monkeypatch.setattr(
+        worker_runner,
+        "run_worker_tests",
+        lambda *_args, **_kwargs: {
+            "ok": False,
+            "error": "docker_unavailable",
+            "output": "",
+        },
+    )
+    suite_hash = json.loads(
+        (run["run_dir"] / "run.json").read_text(encoding="utf-8")
+    )["runtime_benchmark_suite_sha256"]
+
+    result = worker_runner._run_runtime_benchmark(
+        run["run_dir"], run["baseline_dir"], run["worker_dir"], suite_hash
+    )
+
+    assert result["status"] == "unavailable"
+    assert result["baseline"]["score"] is None
+    assert result["candidate"]["score"] is None
+    assert not worker_runner._runtime_benchmark_passed({
+        "parent_sha256": worker_runner._sha256(b"VALUE = 1\n"),
+        "candidate_sha256": worker_runner._sha256(b"VALUE = 2\n"),
+        "benchmark": result,
+    })
+
+
+def test_runtime_lineage_persists_and_bounds_recent_entries(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    monkeypatch.setattr(worker_runner, "MAX_RUNTIME_LINEAGE_RECORDS", 2)
+    parent_hash = "1" * 64
+    candidate_hash = "2" * 64
+    benchmark = {
+        "profile": worker_runner.RUNTIME_BENCHMARK_PROFILE,
+        "suite_sha256": "a" * 64,
+        "status": "passed",
+        "baseline": {"runtime_sha256": parent_hash, "score": 1.0, "ok": True},
+        "candidate": {"runtime_sha256": candidate_hash, "score": 1.0, "ok": True},
+        "score_delta": 0.0,
+    }
+    for index in range(3):
+        worker_runner._append_runtime_lineage(runs, {
+            "run_id": f"run{index}",
+            "parent_sha256": parent_hash,
+            "candidate_sha256": candidate_hash,
+            "candidate_status": "pending_review",
+            "benchmark": benchmark,
+        })
+
+    result = worker_runner.list_worker_runtime_lineage(runs_root=runs, limit=10)
+
+    assert result["ok"] is True
+    assert [entry["run_id"] for entry in result["entries"]] == ["run1", "run2"]
+    assert result["entries"][-1]["benchmark"]["candidate"]["score"] == 1.0
 
 
 def test_runtime_candidate_requires_exact_approval_and_can_be_rolled_back(
@@ -371,6 +504,11 @@ def test_runtime_candidate_requires_exact_approval_and_can_be_rolled_back(
     assert {item["sha256"] for item in releases["releases"]} == {
         previous_hash, candidate_hash
     }
+    candidate_release = next(
+        item for item in releases["releases"] if item["sha256"] == candidate_hash
+    )
+    assert candidate_release["parent_sha256"] == previous_hash
+    assert candidate_release["benchmark"]["candidate_score"] == 1.0
 
     rolled_back = worker_runner.rollback_worker_runtime(
         previous_hash,
@@ -379,6 +517,49 @@ def test_runtime_candidate_requires_exact_approval_and_can_be_rolled_back(
         runs_root=runs,
     )
     assert rolled_back["ok"] is True
+    assert active_runtime.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_runtime_promotion_rejects_benchmark_for_different_parent(
+    tmp_path, monkeypatch
+):
+    project, runs, run, active_runtime = _create_runtime_candidate(tmp_path, monkeypatch)
+    record_path = run["run_dir"] / "run.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["worker_runtime"]["parent_sha256"] = "0" * 64
+    record["worker_runtime"]["benchmark"]["baseline"]["runtime_sha256"] = "0" * 64
+    worker_runner._write_record(run["run_dir"], record)
+
+    result = worker_runner.promote_worker_runtime(
+        "upgrade",
+        "promote worker runtime upgrade",
+        project_root=project,
+        runs_root=runs,
+    )
+
+    assert result["ok"] is False
+    assert "benchmark must pass" in result["detail"]
+    assert active_runtime.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_runtime_promotion_rejects_benchmark_for_different_suite(
+    tmp_path, monkeypatch
+):
+    project, runs, run, active_runtime = _create_runtime_candidate(tmp_path, monkeypatch)
+    record_path = run["run_dir"] / "run.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["worker_runtime"]["benchmark"]["suite_sha256"] = "0" * 64
+    worker_runner._write_record(run["run_dir"], record)
+
+    result = worker_runner.promote_worker_runtime(
+        "upgrade",
+        "promote worker runtime upgrade",
+        project_root=project,
+        runs_root=runs,
+    )
+
+    assert result["ok"] is False
+    assert "benchmark must pass" in result["detail"]
     assert active_runtime.read_text(encoding="utf-8") == "VALUE = 1\n"
 
 

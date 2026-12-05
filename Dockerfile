@@ -12,7 +12,7 @@ RUN python -m pip install --no-cache-dir --requirement /tmp/requirements.txt \
 
 COPY agent_loop.py harness.py main.py protocol.py response.py sandbox.py worker_gateway.py worker_runner.py observer_server.py ./
 COPY observer/ ./observer/
-COPY isolated_worker/runtime.py ./isolated_worker/runtime.py
+COPY isolated_worker/contracts.py isolated_worker/runtime.py ./isolated_worker/
 
 RUN mkdir -p /app/workspace /app/tools /app/logs /app/.agent_worker_runs \
     && chmod -R a-w /app \
